@@ -23,6 +23,7 @@ const fs = require('fs');
 const path = require('path');
 const { decode } = require('./bolt11');
 const lnurl = require('./lnurl');
+const lspRelay = require('./lsp-relay');
 
 const PORT = Number(process.env.PORT || 3250);         // Cloudflare's tunnel
 const TOR_PORT = Number(process.env.TOR_PORT || 3251); // the onion: headers are not trusted
@@ -571,9 +572,7 @@ async function apiLsp(req, u, who) {
     const [st, d] = await lsp('GET', '/v1/info', null, who);
     if (st !== 200 || !/^0[23][0-9a-f]{64}$/.test(d.pubkey || '')) return [503, { error: 'unavailable' }];
     lspNode = d.pubkey;
-    return [200, { name: LSP_NAME, pubkey: d.pubkey, uris: (d.uris || []).slice(0, 6), minSats: d.minSats, maxSats: d.maxSats,
-      stepSats: d.stepSats, feePerMillion: d.feePerMillion, availableSats: d.availableSats, minDays: d.minDays,
-      private: d.private, quoteSeconds: d.quoteSeconds }];
+    return [200, lspRelay.infoReply(d, LSP_NAME)];
   }
   if (req.method === 'POST' && u.pathname === '/api/lsp/quote') {
     if (!allow('lspq:' + who, who === 'tor' ? 30 : 10, 10 * 60_000)) return [429, { error: 'limit' }];
@@ -581,20 +580,17 @@ async function apiLsp(req, u, who) {
     const b = await readBody(req).catch(() => null);
     if (!b) return [400, { error: 'invalid_request' }];
     // The page sends the node as pubkey@host:port and no signature: the LSP connects to it.
-    const body = { pubkey: String(b.pubkey || '').trim().toLowerCase(), sats: Number(b.sats), host: String(b.host || '').trim().slice(0, 120) };
-    const [st, d] = await lsp('POST', '/v1/quote', body, who);
+    // Optional: public (boolean) and payment "onchain" with a refundAddress.
+    const [st, d] = await lsp('POST', '/v1/quote', lspRelay.quoteBody(b), who);
     if (st !== 200) return [st === 429 ? 429 : st === 503 ? 503 : 400, { error: 'lsp', message: String(d.error || '').slice(0, 300) }];
-    let inv;
-    try { inv = decode(d.invoice); } catch { return [502, { error: 'bad_hold' }]; }
-    if (!lspNode || inv.payee !== lspNode || inv.msat !== BigInt(d.fee) * 1000n) return [502, { error: 'bad_hold' }];
-    return [200, { id: d.id, invoice: d.invoice, fee: d.fee, sats: d.sats, expires: d.expires, minDays: d.minDays }];
+    return lspRelay.quoteReply(d, lspNode, decode);
   }
   const m = /^\/api\/lsp\/order\/([0-9a-f]{16})$/.exec(u.pathname);
   if (req.method === 'GET' && m) {
     if (!allow('lspo:' + who, who === 'tor' ? 240 : 60, 60_000)) return [429, { error: 'limit' }];
     const [st, d] = await lsp('GET', `/v1/order/${m[1]}`, null, who);
     if (st !== 200) return [404, { error: 'not_found' }];
-    return [200, { status: d.status, sats: d.sats, fee: d.fee, expires: d.expires, fundingTxid: d.fundingTxid, reason: d.reason, minUntil: d.minUntil }];
+    return [200, lspRelay.orderReply(d)];
   }
   return [404, { error: 'not_found' }];
 }

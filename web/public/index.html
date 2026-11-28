@@ -7,7 +7,7 @@
 <meta name="description" content="Pay a Lightning invoice on another chain with your coins. Non-custodial: your payment is only collected once the invoice is paid.">
 <meta name="color-scheme" content="dark light">
 <link rel="icon" href="favicon.png" type="image/png">
-<link rel="stylesheet" href="style.css?v=4">
+<link rel="stylesheet" href="style.css?v=5">
 </head>
 <body>
 <main>
@@ -162,38 +162,107 @@
       <div class="pcard"><span class="plabel" id="lspDaysL"></span><strong id="lspDays"></strong></div>
     </section>
 
-    <section id="lsp1" class="card">
-      <label for="lspPubkey" id="lspPubkeyL"></label>
-      <input id="lspPubkey" class="field mono" spellcheck="false" autocomplete="off" autocapitalize="off" placeholder="02…@host:9735">
-      <label for="lspSize" id="lspSizeL" class="mt"></label>
-      <select id="lspSize" class="field"></select>
-      <dl class="sum mt"><dt id="lspPayL"></dt><dd id="lspPay" class="hi"></dd></dl>
-      <button id="lspPrepBtn" class="btn primary wide"></button>
-      <p id="lspErr1" class="err" hidden></p>
-    </section>
+    <ol class="stepper" id="lspStepper">
+      <li data-s="1"><b>1</b><span id="lspStep1T"></span></li>
+      <li data-s="2"><b>2</b><span id="lspStep2T"></span></li>
+      <li data-s="3"><b>3</b><span id="lspStep3T"></span></li>
+    </ol>
 
-    <section id="lsp3" class="card" hidden>
-      <p class="big"><span id="lspPayNowL"></span> <strong id="lspPayNow"></strong></p>
-      <p class="timer"><span id="lspInvLeftL"></span> <strong id="lspInvLeft">10:00</strong></p>
-      <a id="lspQrLink" class="qr" href="#"><img id="lspQr" alt="QR"></a>
-      <div class="row">
-        <button id="lspCopyInv" class="btn ghost"></button>
-        <a id="lspOpenInv" class="btn primary" href="#"></a>
+    <div class="lspgrid">
+      <div class="lspmain">
+        <section id="lsp1">
+          <h2 id="lspPkgT"></h2>
+          <div class="pkgs" id="lspPkgs" role="radiogroup"></div>
+
+          <div class="card">
+            <h2 id="lspOptT"></h2>
+            <label for="lspPubkey" id="lspPubkeyL"></label>
+            <input id="lspPubkey" class="field mono" spellcheck="false" autocomplete="off" autocapitalize="off" placeholder="02…@host:9735">
+            <p class="note" id="lspPubkeyNote"></p>
+
+            <label class="check mt"><input type="checkbox" id="lspPublic" checked> <span id="lspPublicL"></span></label>
+            <p class="note" id="lspPublicNote"></p>
+
+            <p class="flabel mt" id="lspMethodL"></p>
+            <div class="methods" role="radiogroup">
+              <label class="method"><input type="radio" name="lspMethod" value="lightning" checked><span><strong id="lspMLnT"></strong><small id="lspMLnD"></small></span></label>
+              <label class="method" id="lspMChainBox"><input type="radio" name="lspMethod" value="onchain" id="lspMChain"><span><strong id="lspMChT"></strong><small id="lspMChD"></small></span></label>
+            </div>
+            <div id="lspRefundBox" hidden>
+              <label for="lspRefund" id="lspRefundL" class="mt"></label>
+              <input id="lspRefund" class="field mono" spellcheck="false" autocomplete="off" autocapitalize="off" placeholder="bc1…">
+              <p class="note" id="lspRefundNote"></p>
+            </div>
+          </div>
+        </section>
+
+        <section id="lsp3" class="card" hidden>
+          <p class="big"><span id="lspPayNowL"></span> <strong id="lspPayNow"></strong></p>
+          <p class="timer"><span id="lspInvLeftL"></span> <strong id="lspInvLeft">10:00</strong></p>
+          <a id="lspQrLink" class="qr" href="#"><img id="lspQr" alt="QR"></a>
+          <div class="row">
+            <button id="lspCopyInv" class="btn ghost"></button>
+            <a id="lspOpenInv" class="btn primary" href="#"></a>
+          </div>
+          <p class="status" id="lspStatus"></p>
+          <p class="note" id="lspHoldNote"></p>
+        </section>
+
+        <section id="lspChain" class="card" hidden>
+          <p class="warnbox" id="lspChainWarn"></p>
+          <p class="big"><span id="lspChainPayL"></span> <strong id="lspChainAmt"></strong></p>
+          <p class="note nomt" id="lspChainAmtCoin"></p>
+          <p class="timer" id="lspChainTimer"><span id="lspChainLeftL"></span> <strong id="lspChainLeft">60:00</strong></p>
+          <a id="lspChainQrLink" class="qr" href="#"><img id="lspChainQr" alt="QR"></a>
+          <p class="flabel mt" id="lspChainAddrL"></p>
+          <code id="lspChainAddr" class="addr"></code>
+          <div class="row">
+            <button id="lspCopyAddr" class="btn ghost"></button>
+            <button id="lspCopyAmt" class="btn ghost"></button>
+          </div>
+          <div class="confs" id="lspConfs" hidden>
+            <div class="confbar"><i id="lspConfBar"></i></div>
+            <p class="note nomt" id="lspConfText"></p>
+          </div>
+          <p class="status" id="lspChainStatus"></p>
+          <p class="note" id="lspChainNote"></p>
+          <p class="note mono" id="lspOrderRef"></p>
+        </section>
+
+        <section id="lsp4" class="card" hidden>
+          <p class="big" id="lspDoneT"></p>
+          <p id="lspDoneText"></p>
+          <button id="lspAgain" class="btn primary wide"></button>
+        </section>
       </div>
-      <p class="status" id="lspStatus"></p>
-      <p class="note" id="lspHoldNote"></p>
-    </section>
 
-    <section id="lsp4" class="card" hidden>
-      <p class="big" id="lspDoneT"></p>
-      <p id="lspDoneText"></p>
-      <button id="lspAgain" class="btn primary wide"></button>
-    </section>
+      <aside class="lspside">
+        <div class="card summary">
+          <h2 id="lspSumT"></h2>
+          <dl class="sum">
+            <dt id="lspSumCapL"></dt><dd id="lspSumCap"></dd>
+            <dt id="lspSumVisL"></dt><dd id="lspSumVis"></dd>
+            <dt id="lspSumDaysL"></dt><dd id="lspSumDays"></dd>
+            <dt id="lspSumFeeL"></dt><dd id="lspSumFee"></dd>
+            <dt id="lspSumMethodL"></dt><dd id="lspSumMethod"></dd>
+            <dt class="tot" id="lspSumTotL"></dt><dd class="tot hi" id="lspSumTot"></dd>
+          </dl>
+          <p class="note" id="lspSumNote"></p>
+          <button id="lspPrepBtn" class="btn primary wide"></button>
+          <p id="lspErr1" class="err" hidden></p>
+        </div>
+      </aside>
+    </div>
 
     <section class="how">
       <h2 id="lspHowT"></h2>
       <ol><li id="lspHow1"></li><li id="lspHow2"></li><li id="lspHow3"></li><li id="lspHow4"></li></ol>
       <p class="note" id="lspRules"></p>
+    </section>
+
+    <section class="terms">
+      <h2 id="lspTermsT"></h2>
+      <div class="termgrid" id="lspTerms"></div>
     </section>
   </div>
   <footer><span data-t="footer"></span> · <a href="https://github.com/paulscode/lightning-fork" rel="noreferrer">Lightning Fork</a></footer>
@@ -211,7 +280,7 @@
 <script src="qrcode.js"></script>
 <script src="jsqr.js"></script>
 <script src="app.js?v=5"></script>
-<script src="lsp.js?v=4"></script>
+<script src="lsp.js?v=5"></script>
 <script src="kiloswap.js?v=1"></script>
 </body>
 </html>
