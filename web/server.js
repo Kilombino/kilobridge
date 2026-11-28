@@ -547,6 +547,7 @@ async function apiLnurl(body, who) {
 const LSP_URL = (process.env.LSP_URL || '').replace(/\/+$/, '');
 const LSP_NAME = process.env.LSP_NAME || `${LABELS.op} LSP`;
 let lspNode = null;
+let lspFeePerMillion = null;   // from the LSP's info: every quote's fee is checked against it
 
 function lsp(method, p, body, who) {
   return new Promise((resolve, reject) => {
@@ -572,6 +573,7 @@ async function apiLsp(req, u, who) {
     const [st, d] = await lsp('GET', '/v1/info', null, who);
     if (st !== 200 || !/^0[23][0-9a-f]{64}$/.test(d.pubkey || '')) return [503, { error: 'unavailable' }];
     lspNode = d.pubkey;
+    if (Number.isInteger(d.feePerMillion) && d.feePerMillion > 0) lspFeePerMillion = d.feePerMillion;
     return [200, lspRelay.infoReply(d, LSP_NAME)];
   }
   if (req.method === 'POST' && u.pathname === '/api/lsp/quote') {
@@ -581,9 +583,10 @@ async function apiLsp(req, u, who) {
     if (!b) return [400, { error: 'invalid_request' }];
     // The page sends the node as pubkey@host:port and no signature: the LSP connects to it.
     // Optional: public (boolean) and payment "onchain" with a refundAddress.
-    const [st, d] = await lsp('POST', '/v1/quote', lspRelay.quoteBody(b), who);
+    const qb = lspRelay.quoteBody(b);
+    const [st, d] = await lsp('POST', '/v1/quote', qb, who);
     if (st !== 200) return [st === 429 ? 429 : st === 503 ? 503 : 400, { error: 'lsp', message: String(d.error || '').slice(0, 300) }];
-    return lspRelay.quoteReply(d, lspNode, decode);
+    return lspRelay.quoteReply(d, lspNode, decode, { feePerMillion: lspFeePerMillion, sats: qb.sats });
   }
   const m = /^\/api\/lsp\/order\/([0-9a-f]{16})$/.exec(u.pathname);
   if (req.method === 'GET' && m) {
@@ -622,8 +625,18 @@ const CORS = {
   'cross-origin-resource-policy': 'cross-origin',
 };
 
+// The inbound channel calls that act (POST /api/lsp/…) are for this page only: no CORS, so
+// another site's script cannot order channels through a visitor's browser (and its IP).
+// GET /api/lsp/info and /api/lsp/order/… stay open like the rest of the API.
+const CORS_LSP_PREFLIGHT = { ...CORS, 'access-control-allow-methods': 'GET, OPTIONS' };
+function corsFor(req) {
+  if (!req.url.startsWith('/api/')) return {};
+  const p = lspRelay.lspCors(req.method, req.url);
+  return p === 'none' ? {} : p === 'get-only' ? CORS_LSP_PREFLIGHT : CORS;
+}
+
 function send(res, status, obj) {
-  const api = res.req.url.startsWith('/api/') ? CORS : {};
+  const api = corsFor(res.req);
   res.writeHead(status, { ...headers(res), ...api, 'content-type': 'application/json', 'cache-control': 'no-store' });
   res.end(JSON.stringify(obj));
 }
@@ -641,7 +654,7 @@ const server = http.createServer({ connectionsCheckingInterval: 2_000 }, async (
   const who = visitor(req);
   try {
     if (req.method === 'OPTIONS' && u.pathname.startsWith('/api/')) {
-      res.writeHead(204, { ...headers(res), ...CORS });
+      res.writeHead(204, { ...headers(res), ...corsFor(req) });
       return res.end();
     }
     if (req.method === 'POST' && (u.pathname === '/api/check' || u.pathname === '/api/quote')) {

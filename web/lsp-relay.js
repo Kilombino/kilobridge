@@ -31,9 +31,21 @@ function quoteBody(b) {
   return body;
 }
 
-// The LSP's answer, checked before the visitor sees it: a Lightning hold invoice must be the
-// LSP node's and for the fee; an on-chain order must name an address and exactly the fee.
-function quoteReply(d, lspNode, decode) {
+// The fee the LSP announced for a channel of `sats` (feePerMillion from /v1/info).
+function feeOk(d, expect) {
+  const fpm = expect && expect.feePerMillion;
+  if (!Number.isInteger(fpm) || fpm <= 0) return false;                     // info not read yet: nothing to check against
+  if (!Number.isInteger(d.sats) || d.sats <= 0 || d.sats % 1_000_000) return false;
+  if (expect.sats != null && d.sats !== expect.sats) return false;          // the size the visitor asked for
+  return Number.isInteger(d.fee) && d.fee === (d.sats * fpm) / 1e6;
+}
+
+// The LSP's answer, checked before the visitor sees it: the fee must be the announced one for
+// the size asked (sats × feePerMillion / 10⁶); a Lightning hold invoice must be the LSP node's
+// and for that fee; an on-chain order must name an address and exactly that fee.
+// expect: { feePerMillion (from the LSP's info), sats (asked) }.
+function quoteReply(d, lspNode, decode, expect) {
+  if (!feeOk(d, expect)) return [502, { error: d.method === 'onchain' ? 'bad_onchain' : 'bad_hold' }];
   if (d.method === 'onchain') {
     if (typeof d.address !== 'string' || !ADDRESS.test(d.address) || !Number.isInteger(d.amount) || d.amount !== d.fee || d.amount <= 0) return [502, { error: 'bad_onchain' }];
     return [200, { id: d.id, method: 'onchain', address: d.address, amount: d.amount, fee: d.fee, sats: d.sats, public: d.public === true,
@@ -54,4 +66,12 @@ function orderReply(d) {
   return r;
 }
 
-module.exports = { infoReply, quoteBody, quoteReply, orderReply, ADDRESS };
+// CORS for the inbound channel calls: the reads (GET info, order) are open like the rest of the
+// API ('default'); anything that acts (POST quote) is for the page itself, same origin only:
+// its preflight allows GET only ('get-only') and its answer carries no CORS headers ('none').
+function lspCors(method, url) {
+  if (!String(url).startsWith('/api/lsp/') || method === 'GET' || method === 'HEAD') return 'default';
+  return method === 'OPTIONS' ? 'get-only' : 'none';
+}
+
+module.exports = { infoReply, quoteBody, quoteReply, orderReply, lspCors, ADDRESS };
