@@ -11,7 +11,7 @@
       feeL: 'Fee', fee: (f) => `${f} {OWN} per million`, availL: 'Available now', availNone: 'none right now', daysL: 'Kept open at least', days: (d) => `${d} days`,
       step1: 'Your channel', step2: 'Pay', step3: 'Opening',
       pkgT: 'Choose your capacity', million: (m) => `${m} million {OWN}`, mShort: (m) => `${m}M`, unit: '{OWN} of inbound capacity',
-      feeOf: (f) => `fee ${f} {OWN}`, best: 'Best value', wumbo: 'needs wumbo',
+      feeOf: (f) => `fee ${f} {OWN}`, wumbo: 'needs wumbo',
       desc: { 1: 'To start: small payments and zaps.', 5: 'Everyday use: frequent payments.', 10: 'Shops and regular income.', 25: 'High volume.', 50: 'The largest channel we open.' },
       otherT: 'Other amount', otherD: (min, max) => `Any whole million from ${min} to ${max}.`, otherPh: 'millions',
       optT: 'Make it yours',
@@ -81,7 +81,7 @@
       feeL: 'Comisión', fee: (f) => `${f} {OWN} por millón`, availL: 'Disponible ahora', availNone: 'nada ahora mismo', daysL: 'Abierto como mínimo', days: (d) => `${d} días`,
       step1: 'Tu canal', step2: 'Pago', step3: 'Apertura',
       pkgT: 'Elige la capacidad', million: (m) => `${m} ${m === 1 ? 'millón' : 'millones'} de {OWN}`, mShort: (m) => `${m} M`, unit: '{OWN} de capacidad de entrada',
-      feeOf: (f) => `comisión ${f} {OWN}`, best: 'Más elegido', wumbo: 'necesita wumbo',
+      feeOf: (f) => `comisión ${f} {OWN}`, wumbo: 'necesita wumbo',
       desc: { 1: 'Para empezar: pagos pequeños y zaps.', 5: 'Uso diario: cobros frecuentes.', 10: 'Comercios y cobros habituales.', 25: 'Mucho volumen.', 50: 'El canal más grande que abrimos.' },
       otherT: 'Otra cantidad', otherD: (min, max) => `Cualquier millón entero de ${min} a ${max}.`, otherPh: 'millones',
       optT: 'Ajusta tu canal',
@@ -222,7 +222,6 @@
       b.type = 'button'; b.className = 'pkg'; b.dataset.sats = String(sats); b.setAttribute('role', 'radio');
       b.disabled = sats > top();
       const add = (cls, text) => { const e = document.createElement('span'); e.className = cls; e.textContent = text; b.appendChild(e); return e; };
-      if (m === 10) add('badge', x.best);
       add('cap', fmt(sats)); add('unit', x.unit); add('pfee', x.feeOf(fmt(feeOf(sats)))); add('desc', x.desc[m] ? fill(x.desc[m]) : '');
       if (sats > WUMBO) add('wumbo', x.wumbo);
       b.addEventListener('click', () => { other = false; chosen = sats; updateSel(); });
