@@ -21,6 +21,7 @@
       how1: 'Paste or scan the invoice you want paid, {CHAIN} or {COIN}, or a Lightning address (name@domain) or LNURL with the amount, and check the price. The page tells which chain it is.',
       how2: 'Get an invoice of the other chain with the same payment hash and pay it within 1 minute.',
       pricesNote: 'Market prices, without the bridge\'s fee. Updated every minute.',
+      approx: (a, b, u) => `you pay ≈ ${a}–${b} ${u} right now`,
       chartNote: 'Last 48 hours, hourly, from the market the bridge takes its price from:',
       how3: 'The bridge pays your invoice and only then collects your payment. If it cannot, your payment comes back by itself.',
       limits: (r) => `${r}. No accounts, nothing stored about you.`, range: (min, max, u, c) => `${c} invoices from ${min} to ${max} ${u}`, fee2: 'fee',
@@ -98,6 +99,7 @@
       how1: 'Pega o escanea la factura que quieres pagar, {CHAIN} o {COIN}, o una dirección Lightning (nombre@dominio) o LNURL con el importe, y mira el precio. La página detecta de qué cadena es.',
       how2: 'Obtén una factura de la otra cadena con el mismo hash de pago y págala en menos de 1 minuto.',
       pricesNote: 'Precios de mercado, sin la comisión del puente. Se actualizan cada minuto.',
+      approx: (a, b, u) => `pagas ≈ ${a}–${b} ${u} ahora mismo`,
       chartNote: 'Últimas 48 horas, por horas, del mercado del que el puente toma su precio:',
       how3: 'El bridge paga tu factura y solo entonces cobra tu pago. Si no puede, tu pago vuelve solo.',
       limits: (r) => `${r}. Sin cuentas, no se guarda nada sobre ti.`, range: (min, max, u, c) => `Facturas ${c} de ${min} a ${max} ${u}`, fee2: 'comisión',
@@ -183,15 +185,24 @@
     document.documentElement.lang = lang;
     document.querySelectorAll('[data-t]').forEach((el) => { const v = t()[el.dataset.t]; if (typeof v === 'string') el.textContent = v; });
     document.querySelectorAll('.lang button').forEach((b) => b.classList.toggle('on', b.dataset.lang === lang));
+    renderLimits();
+    showPrices();
+  }
+
+  function renderLimits() {
     if (meta) {
       // Each direction the bridge offers, with its range and fee.
       const dirs = meta.dirs || { toSHA256: meta };
       const parts = [];
-      if (dirs.toSHA256) parts.push(`${t().range(fmt(dirs.toSHA256.min_sat), fmt(dirs.toSHA256.max_sat), L.sha, L.chain)} (${(dirs.toSHA256.spread * 100).toFixed(0)} % ${t().fee2})`);
-      if (dirs.toBLAKE2b) parts.push(`${t().range(fmt(dirs.toBLAKE2b.min_sat), fmt(dirs.toBLAKE2b.max_sat), L.own, L.coin)} (${(dirs.toBLAKE2b.spread * 100).toFixed(0)} % ${t().fee2})`);
+      // What the payer sends for each end of the range, at the current rate and fee (rate = what one
+      // coin paid in buys of the other chain's coin, as /api/info gives it), rounded to 3 digits.
+      const r3 = (n) => fmt(Number(Number(n).toPrecision(3)));
+      const approx = (d, unit) => (d.open && d.rate > 0)
+        ? `; ${t().approx(r3(d.min_sat / d.rate * (1 + d.spread)), r3(d.max_sat / d.rate * (1 + d.spread)), unit)}` : '';
+      if (dirs.toSHA256) parts.push(`${t().range(fmt(dirs.toSHA256.min_sat), fmt(dirs.toSHA256.max_sat), L.sha, L.chain)} (${(dirs.toSHA256.spread * 100).toFixed(0)} % ${t().fee2}${approx(dirs.toSHA256, L.own)})`);
+      if (dirs.toBLAKE2b) parts.push(`${t().range(fmt(dirs.toBLAKE2b.min_sat), fmt(dirs.toBLAKE2b.max_sat), L.own, L.coin)} (${(dirs.toBLAKE2b.spread * 100).toFixed(0)} % ${t().fee2}${approx(dirs.toBLAKE2b, L.sha)})`);
       $('limitsNote').textContent = t().limits(parts.join('; '));
     }
-    showPrices();
   }
 
   // The three market prices above the form: the bridge's coin in dollars and in the other
@@ -211,7 +222,11 @@
     showChart();     // its title uses the labels that came with /api/info
   }
   function loadPrices() {
-    api('/api/info').then((d) => { if (d.labels) L = { ...L, ...d.labels }; prices = d.prices || null; showPrices(); });
+    api('/api/info').then((d) => {
+      if (d.labels) L = { ...L, ...d.labels }; prices = d.prices || null;
+      if (!d.error && d.min_sat) { meta = d; renderLimits(); }   // the limits' approximate amounts follow the rate
+      showPrices();
+    });
   }
   setInterval(loadPrices, 60_000);
 
