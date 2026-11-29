@@ -28,11 +28,13 @@
 //                    which keeps it closed on the web)
 //   TIMEZONE         the day boundary                (default: UTC)
 //   WATCH_SPLICES    tell about channel resizes (splices) of this node too (default: 1; 0 = off)
+//   HEDGE_*          the simulated hedge of each swap on PyBLØCK Exchange: see hedge.js
 'use strict';
 const { execFile } = require('child_process');
 const fs = require('fs');
 const path = require('path');
 const { decode } = require('../web/bolt11');
+const hedge = require('./hedge');
 
 const env = process.env;
 const https = require('https');
@@ -179,10 +181,10 @@ function rest(p) {
 const PATHS = { 'bridge status': '/v2/bridge/status', 'bridge info': '/v2/bridge/info', listchannels: '/v1/channels?peer_alias_lookup=true' };
 const lncli = (...a) => REST ? rest(PATHS[a.join(' ')]) : lncliExec(...a);
 
-async function tell(text) {
+async function tell(text, replyMarkup) {
   const r = await fetch(`https://api.telegram.org/bot${TOKEN}/sendMessage`, {
     method: 'POST', headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ chat_id: CHAT, text, disable_web_page_preview: true }),
+    body: JSON.stringify({ chat_id: CHAT, text, disable_web_page_preview: true, ...(replyMarkup ? { reply_markup: replyMarkup } : {}) }),
   });
   if (!r.ok) throw new Error(`telegram ${r.status} ${await r.text()}`);
 }
@@ -322,7 +324,9 @@ async function tick(st) {
     if (text) {
       const u = await usdtLine(r);
       if (u) text = text.replace(/\nHash:/, `\n${u}\nHash:`);
-      await tell(text);
+      const h = r.state === 'settled' ? await hedgeOf(r) : null;
+      if (h) text = text.replace(/\nHash:/, `\n${h.line}\nHash:`);
+      await tell(text, h && h.buttons);
     }
     st.seen[key] = r.state;
   }
@@ -439,6 +443,38 @@ async function tick(st) {
   }
 }
 
+// The simulated hedge of a settled swap (hedge.js): one line for the message, logged, never fatal.
+const unitOf = dir => dir === 'toBLAKE2b' ? SHA : OWN; // the coin the bridge was paid in
+async function hedgeOf(r, { log = true } = {}) {
+  if (!hedge.ON) return null;
+  const dir = dirOf(r);
+  try {
+    const s = await hedge.simulate(r, dir);
+    if (log) hedge.append(hedge.LOG, s);
+    return { sim: s, line: hedge.line(s, LANG, unitOf(dir)), buttons: hedge.buttons(s, LANG) };
+  } catch (e) {
+    console.error(new Date().toISOString(), 'hedge:', e.message);
+    if (log) hedge.append(hedge.LOG, { ts: Date.now(), hash: String(r.hash).slice(0, 16), dir, error: e.message });
+    return { line: hedge.failLine(LANG), buttons: null };
+  }
+}
+// The exchange's book every 15 minutes, and the day's summary at the hour.
+let bookAt = 0;
+async function hedgeBook(force) {
+  if (!hedge.ON || (!force && Date.now() - bookAt < 15 * 60_000)) return null;
+  bookAt = Date.now();
+  const snap = await hedge.snapshotBook();
+  hedge.append(hedge.BOOK_LOG, snap);
+  return snap;
+}
+async function hedgeSummary(st) {
+  if (!hedge.ON) return;
+  const day = hedge.summaryDue(st);
+  if (!day) return;
+  await tell(hedge.summary(day, hedge.readLog(), LANG, { toSHA256: OWN, toBLAKE2b: SHA }));
+  st.hedgeDay = day;
+}
+
 // Channel resizes (splices) of this node: started, on chain, locked, or not.
 // A channel is known by the outpoint it was opened with, which a resize keeps.
 const signed = n => (n > 0 ? '+' : '') + Number(n).toLocaleString(LANG === 'es' ? 'es-ES' : 'en-US', { useGrouping: 'always' });
@@ -528,6 +564,17 @@ async function chart() {
 (async () => {
   const st = load() || {};
   if (process.argv[2] === '--test') { await tell(M.test); return; }
+  // Local checks, nothing told: a book snapshot (logged), and the hedge of the last settled swap.
+  if (process.argv[2] === '--hedge-book') { console.log(JSON.stringify(await hedgeBook(true))); return; }
+  if (process.argv[2] === '--hedge-last') {
+    const done = [...(await swaps()).values()].filter(r => r.state === 'settled')
+      .sort((a, b) => String(a.updated || a.created).localeCompare(String(b.updated || b.created)));
+    const r = done[done.length - 1];
+    if (!r) { console.log('no settled swap'); return; }
+    const h = await hedgeOf(r, { log: false });
+    console.log(h.line); console.log(JSON.stringify(h.sim, null, 1));
+    return;
+  }
   let n = 0;
   for (;;) {
     try { await tick(st); save(st); } catch (e) { console.error(new Date().toISOString(), e.message); }
@@ -535,6 +582,8 @@ async function chart() {
     if (once) {
       try { await prices(); } catch (e) { console.error(new Date().toISOString(), 'prices:', e.message); }
       try { await chart(); } catch (e) { console.error(new Date().toISOString(), 'chart:', e.message); }
+      try { await hedgeBook(); } catch (e) { console.error(new Date().toISOString(), 'hedge book:', e.message); }
+      try { await hedgeSummary(st); save(st); } catch (e) { console.error(new Date().toISOString(), 'hedge summary:', e.message); }
     }
     if (SPLICES && once) {
       try { await splices(st); save(st); } catch (e) { console.error(new Date().toISOString(), 'splices:', e.message); }
