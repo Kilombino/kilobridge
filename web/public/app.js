@@ -21,6 +21,7 @@
       how1: 'Paste or scan the invoice you want paid, {CHAIN} or {COIN}, or a Lightning address (name@domain) or LNURL with the amount, and check the price. The page tells which chain it is.',
       how2: 'Get an invoice of the other chain with the same payment hash and pay it within 1 minute.',
       pricesNote: 'Market prices, without the bridge\'s fee. Updated every minute.',
+      chartNote: 'Last 48 hours, hourly, from the market the bridge takes its price from:',
       how3: 'The bridge pays your invoice and only then collects your payment. If it cannot, your payment comes back by itself.',
       limits: (r) => `${r}. No accounts, nothing stored about you.`, range: (min, max, u, c) => `${c} invoices from ${min} to ${max} ${u}`, fee2: 'fee',
       footer: 'Non-custodial bridge by {OP}',
@@ -97,6 +98,7 @@
       how1: 'Pega o escanea la factura que quieres pagar, {CHAIN} o {COIN}, o una dirección Lightning (nombre@dominio) o LNURL con el importe, y mira el precio. La página detecta de qué cadena es.',
       how2: 'Obtén una factura de la otra cadena con el mismo hash de pago y págala en menos de 1 minuto.',
       pricesNote: 'Precios de mercado, sin la comisión del puente. Se actualizan cada minuto.',
+      chartNote: 'Últimas 48 horas, por horas, del mercado del que el puente toma su precio:',
       how3: 'El bridge paga tu factura y solo entonces cobra tu pago. Si no puede, tu pago vuelve solo.',
       limits: (r) => `${r}. Sin cuentas, no se guarda nada sobre ti.`, range: (min, max, u, c) => `Facturas ${c} de ${min} a ${max} ${u}`, fee2: 'comisión',
       footer: 'Bridge sin custodia de {OP}',
@@ -206,13 +208,66 @@
     $('pShaUsdL').textContent = `1 ${L.shaCoin}`;
     $('pShaUsd').textContent = usd(prices.sha_usdt);
     $('prices').hidden = false;
+    showChart();     // its title uses the labels that came with /api/info
   }
   function loadPrices() {
     api('/api/info').then((d) => { if (d.labels) L = { ...L, ...d.labels }; prices = d.prices || null; showPrices(); });
   }
   setInterval(loadPrices, 60_000);
+
+  // The price chart: BTC/Spamcoin (the bridge's coin in the other chain's coin) from NonKYC's
+  // hourly candles, drawn as an SVG line with its range (built with DOM calls: the CSP has no
+  // inline styles or scripts).
+  let chartData = null;
+  const SVGNS = 'http://www.w3.org/2000/svg';
+  const svgEl = (tag, attrs) => { const e = document.createElementNS(SVGNS, tag); for (const k in attrs) e.setAttribute(k, attrs[k]); return e; };
+  function showChart() {
+    const c = chartData;
+    if (!c || !Array.isArray(c.bars) || c.bars.length < 2) { $('chart').hidden = true; return; }
+    const loc = lang === 'es' ? 'es-ES' : 'en-US';
+    const p8 = (v) => v.toLocaleString(loc, { minimumFractionDigits: 6, maximumFractionDigits: 6 });
+    const bars = c.bars, closes = bars.map((b) => b[4]);
+    // the scale follows the closes (a single wild wick would flatten the line); wicks are clipped
+    const cMax = Math.max(...closes), cMin = Math.min(...closes), pad = (cMax - cMin) * 0.12 || cMax * 0.005;
+    const hi = cMax + pad, lo = cMin - pad;
+    const last = closes[closes.length - 1], first = bars[0][1] || closes[0];
+    const chg = (last / first - 1) * 100;
+    $('chartTitle').textContent = `${L.coin}/${L.shaCoin} · NonKYC`;
+    $('chartLast').textContent = p8(last);
+    $('chartChg').textContent = `${chg >= 0 ? '+' : ''}${chg.toFixed(2)} % · 48 h`;
+    $('chartChg').className = 'cchg ' + (chg >= 0 ? 'up' : 'down');
+    if (c.market) $('chartLink').href = 'https://nonkyc.io/market/' + encodeURIComponent(c.market);
+    const W = 600, H = 200, PL = 8, PR = 64, PT = 10, PB = 22;
+    const x = (i) => PL + (i / (bars.length - 1)) * (W - PL - PR);
+    const span = hi - lo || hi * 0.01 || 1;
+    const y = (v) => PT + (1 - (v - lo) / span) * (H - PT - PB);
+    const svg = svgEl('svg', { viewBox: `0 0 ${W} ${H}`, role: 'img', 'aria-label': `${L.coin}/${L.shaCoin}` });
+    const col = chg >= 0 ? '#3ecf8e' : '#ff6b6b';
+    for (const v of [hi, (hi + lo) / 2, lo]) {
+      svg.appendChild(svgEl('line', { x1: PL, x2: W - PR, y1: y(v), y2: y(v), stroke: 'currentColor', 'stroke-opacity': '0.12' }));
+      const tx = svgEl('text', { x: W - PR + 6, y: y(v) + 4 }); tx.textContent = p8(v); svg.appendChild(tx);
+    }
+    // the high-low range of each hour, faint, then the closing line
+    const clip = (v) => Math.min(hi, Math.max(lo, v));
+    bars.forEach((b, i) => svg.appendChild(svgEl('line', { x1: x(i), x2: x(i), y1: y(clip(b[2])), y2: y(clip(b[3])), stroke: col, 'stroke-opacity': '0.25', 'stroke-width': '3' })));
+    const pts = closes.map((v, i) => `${x(i).toFixed(1)},${y(v).toFixed(1)}`).join(' ');
+    svg.appendChild(svgEl('polygon', { points: `${x(0)},${H - PB} ${pts} ${x(bars.length - 1)},${H - PB}`, fill: col, 'fill-opacity': '0.08' }));
+    svg.appendChild(svgEl('polyline', { points: pts, fill: 'none', stroke: col, 'stroke-width': '2', 'stroke-linejoin': 'round' }));
+    svg.appendChild(svgEl('circle', { cx: x(bars.length - 1), cy: y(last), r: '3.5', fill: col }));
+    const hh = (t) => new Date(t).toLocaleString(loc, { weekday: 'short', hour: '2-digit', minute: '2-digit' });
+    for (const i of [0, Math.floor((bars.length - 1) / 2), bars.length - 1]) {
+      const tx = svgEl('text', { x: x(i), y: H - 6, 'text-anchor': i === 0 ? 'start' : i === bars.length - 1 ? 'end' : 'middle' });
+      tx.textContent = hh(bars[i][0]); svg.appendChild(tx);
+    }
+    $('chartBox').replaceChildren(svg);
+    $('chart').hidden = false;
+  }
+  function loadChart() { api('/api/chart').then((d) => { chartData = d; showChart(); }).catch(() => {}); }
+  loadChart();
+  setInterval(loadChart, 5 * 60_000);
   document.querySelectorAll('.lang button').forEach((b) => b.addEventListener('click', () => {
     lang = b.dataset.lang; try { localStorage.setItem('lang', lang); } catch {}
+    setTimeout(showChart, 0);
     applyLang();
   }));
 

@@ -503,6 +503,28 @@ async function prices() {
   fs.renameSync(PRICES + '.tmp', PRICES);
 }
 
+// The page's price chart: NonKYC's hourly candles of the market the bridge prices from (its
+// coin in the other chain's coin), last 48 hours, next to prices.json. Every 5 minutes.
+const CHART = env.CHART_FILE || path.join(path.dirname(LIMITS), 'chart.json');
+const CHART_MARKET = env.CHART_MARKET || 'BTCB2_BTC';
+let chartAt = 0;
+async function chart() {
+  if (!CHART_MARKET || Date.now() - chartAt < 5 * 60_000) return;
+  const to = Math.floor(Date.now() / 1000);
+  const url = `https://api.nonkyc.io/api/v2/market/candles?symbol=${encodeURIComponent(CHART_MARKET)}&resolution=60&from=${to - 48 * 3600}&to=${to}`;
+  const r = await fetch(url, { signal: AbortSignal.timeout(15_000) });
+  if (!r.ok) throw new Error(`candles HTTP ${r.status}`);
+  const j = await r.json();
+  const bars = (j.bars || []).filter(b => Number.isFinite(b.time) && b.close > 0)
+    .map(b => [b.time, +b.open, +b.high, +b.low, +b.close, +b.volume || 0]).slice(-48);
+  if (bars.length < 2) throw new Error('candles: no data');
+  const c = { updated: Date.now(), market: CHART_MARKET, source: 'NonKYC', bars };
+  fs.writeFileSync(CHART + '.tmp', JSON.stringify(c), { mode: 0o644 });
+  fs.chmodSync(CHART + '.tmp', 0o644);
+  fs.renameSync(CHART + '.tmp', CHART);
+  chartAt = Date.now();
+}
+
 (async () => {
   const st = load() || {};
   if (process.argv[2] === '--test') { await tell(M.test); return; }
@@ -512,6 +534,7 @@ async function prices() {
     const once = n++ % SPLICE_EVERY === 0; // once a minute
     if (once) {
       try { await prices(); } catch (e) { console.error(new Date().toISOString(), 'prices:', e.message); }
+      try { await chart(); } catch (e) { console.error(new Date().toISOString(), 'chart:', e.message); }
     }
     if (SPLICES && once) {
       try { await splices(st); save(st); } catch (e) { console.error(new Date().toISOString(), 'splices:', e.message); }

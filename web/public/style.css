@@ -160,3 +160,13 @@ code.addr { font-size: 14px; text-align: center; }
 .summary .sum { column-gap: 0; }
 .summary .sum dd { padding-left: 16px; }
 #lspDoneText, #lspChainNote, #lspOrderRef { overflow-wrap: anywhere; }
+
+.chart { padding: 14px 16px 10px; margin: 0 0 20px; }
+.chead { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; margin-bottom: 6px; }
+.clast { font-variant-numeric: tabular-nums; font-weight: 700; }
+.cchg { font-size: .85rem; font-variant-numeric: tabular-nums; }
+.cchg.up { color: #3ecf8e; } .cchg.down { color: #ff6b6b; }
+.cbox svg { display: block; width: 100%; height: auto; }
+.cbox text { fill: var(--muted); font-size: 11px; font-family: inherit; }
+.chart a { color: var(--gold); text-decoration: none; font-weight: 700; }
+.chart a:hover { text-decoration: underline; }

@@ -50,6 +50,7 @@ const codeFor = who => (who === 'tor' ? CODE_TOR : CODE);
 const LIMITS = process.env.LIMITS_FILE || '/srv/bridge-limits/limits.json';
 // Market prices the watcher publishes next to the limits (this server has no internet).
 const PRICES = process.env.PRICES_FILE || path.join(path.dirname(LIMITS), 'prices.json');
+const CHART = process.env.CHART_FILE || path.join(path.dirname(LIMITS), 'chart.json');
 const STATE_DIR = process.env.STATE_DIRECTORY || path.join(__dirname, 'state');
 const REQUOTES = path.join(STATE_DIR, 'requotes.json');
 const LIVE = path.join(STATE_DIR, 'live.json');
@@ -683,6 +684,17 @@ const server = http.createServer({ connectionsCheckingInterval: 2_000 }, async (
     if (req.method === 'GET' && u.pathname === '/api/pow') {
       if (!allow('pow:' + who, who === 'tor' ? 120 : 30, 60_000)) return send(res, 429, { error: 'limit' });
       return send(res, 200, powChallenge());
+    }
+    if (req.method === 'GET' && u.pathname === '/api/chart') {
+      // NonKYC's hourly candles for the page's chart (written by the watcher); only while fresh.
+      try {
+        const c = JSON.parse(fs.readFileSync(CHART, 'utf8'));
+        if (isMsat(c.updated) && Date.now() - c.updated < 30 * 60_000 && Array.isArray(c.bars) && c.bars.length > 1) {
+          const bars = c.bars.filter(b => Array.isArray(b) && b.length >= 5 && b.every(Number.isFinite)).slice(-48);
+          return send(res, 200, { market: String(c.market || ''), source: 'NonKYC', updated: c.updated, bars });
+        }
+      } catch {}
+      return send(res, 200, { bars: [] });
     }
     if (req.method === 'GET' && u.pathname === '/api/info') {
       const all = await infoAll().catch(() => null);
