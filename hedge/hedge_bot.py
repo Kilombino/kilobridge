@@ -1,0 +1,215 @@
+#!/usr/bin/env python3
+"""Phase 2: a Telegram bot that offers to cover each settled bridge swap on PyBLØCK Exchange.
+
+It follows the watcher's simulation log (one JSON line per settled swap). For each new swap it
+sends a message with the simulated cover and three buttons (cover all, cover half, ignore). A press
+from the owner's chat runs hedge_exec.py, which re-checks every chunk's profit before paying and
+reports each chunk. One cover at a time; each swap can be covered once.
+
+Config (~/.config/bridge-hedge/tokens.env): HEDGE_BOT_TOKEN, HEDGE_CHAT_ID, plus hedge_exec's keys.
+Optional: HEDGE_SIM_LOG, HEDGE_BUTTON_TTL_S (default 1800), HEDGE_MIN_XBT (default 100000).
+"""
+import json
+import math
+import os
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+import urllib.request
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+TOK = os.path.expanduser('~/.config/bridge-hedge/tokens.env')
+STATE = os.path.expanduser('~/.local/state/bridge-watch/hedge-bot.json')
+
+
+def conf():
+    out = {}
+    for line in open(TOK):
+        if '=' in line and not line.startswith('#'):
+            k, v = line.strip().split('=', 1)
+            out[k] = v
+    return out
+
+
+C = conf()
+BOT = f"https://api.telegram.org/bot{C['HEDGE_BOT_TOKEN']}"
+CHAT = str(C['HEDGE_CHAT_ID'])
+SIM = os.path.expanduser(C.get('HEDGE_SIM_LOG', '~/.local/state/bridge-watch/hedge-sim.jsonl'))
+TTL = int(C.get('HEDGE_BUTTON_TTL_S', '1800'))
+MIN_XBT = int(C.get('HEDGE_MIN_XBT', '100000'))
+RUNNING = threading.Lock()      # one cover at a time
+SAVE = threading.Lock()
+
+
+def tg(method, **params):
+    data = urllib.parse.urlencode({k: (json.dumps(v) if isinstance(v, (dict, list)) else v)
+                                   for k, v in params.items()}).encode()
+    try:
+        return json.loads(urllib.request.urlopen(f'{BOT}/{method}', data, timeout=70).read())
+    except Exception as e:
+        print(time.strftime('%F %T'), method, 'failed:', e, file=sys.stderr, flush=True)
+        return {}
+
+
+def load():
+    try:
+        return json.load(open(STATE))
+    except Exception:
+        return {'offset': 0, 'sim_pos': None, 'swaps': {}}
+
+
+def save(st):
+    with SAVE:
+        os.makedirs(os.path.dirname(STATE), exist_ok=True)
+        tmp = STATE + '.tmp'
+        with open(tmp, 'w') as f:
+            json.dump(st, f)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, STATE)
+
+
+def fmt(n):
+    return f'{int(round(n)):,}'.replace(',', '.')
+
+
+def plan_of(s):
+    """hedge_exec arguments for a simulated swap: direction, target XBT sats, bridge rate."""
+    if s['dir'] == 'toBLAKE2b':
+        # the bridge paid out XBT and received suits: buy the XBT back
+        return 'buy_xbt', int(s['paidOut']), s['received'] / s['paidOut']
+    # the bridge received XBT and paid out suits: sell just enough XBT to get the suits back
+    price = (s.get('desk') or {}).get('sell') or s.get('price')
+    target = math.ceil(s['paidOut'] / price) if price else int(s['received'])
+    return 'sell_xbt', min(target, int(s['received'])), s['paidOut'] / s['received']
+
+
+def offer(st, s):
+    d, target, _ = plan_of(s)
+    if target < MIN_XBT:
+        return
+    when = time.strftime('%H:%M', time.localtime(int(s['ts'] / 1000)))
+    if s['dir'] == 'toBLAKE2b':
+        head = (f"⚡ Swap del bridge ({when}): te pagaron {fmt(s['received'])} suits y pagaste {fmt(s['paidOut'])} sats BTC "
+                f"(comisión cobrada {s['bridgePct']:.1f} %).\n🧮 Cubrir = comprar {fmt(target)} sats BTC en PyBLØCK")
+    else:
+        head = (f"⚡ Swap del bridge ({when}): te pagaron {fmt(s['received'])} sats BTC y pagaste {fmt(s['paidOut'])} suits "
+                f"(comisión cobrada {s['bridgePct']:.1f} %).\n🧮 Cubrir = vender ~{fmt(target)} sats BTC en PyBLØCK para recuperar los suits")
+    sim = (f"Simulado ahora: {s['n']} cambio(s), margen neto ≈ {s['netPct']:+.1f} %"
+           + ('' if s.get('hedgeable') else f" (hoy solo cabe el {100 * s.get('frac', 0):.0f} % por su tope)"))
+    text = f"{head}\n{sim}\n⏳ Botones válidos {TTL // 60} min. Antes de pagar cada cambio se vuelve a comprobar que da beneficio."
+    kb = {'inline_keyboard': [[{'text': '✅ Cubrir todo', 'callback_data': f"h:{s['id']}:all"},
+                               {'text': '½ Cubrir la mitad', 'callback_data': f"h:{s['id']}:half"},
+                               {'text': '❌ Ignorar', 'callback_data': f"h:{s['id']}:no"}]]}
+    r = tg('sendMessage', chat_id=CHAT, text=text, reply_markup=kb)
+    msg = (r.get('result') or {}).get('message_id')
+    st['swaps'][s['id']] = {'sim': s, 'msg': msg, 'status': 'offered', 'at': int(time.time())}
+    save(st)
+
+
+def follow_sim(st):
+    if not os.path.exists(SIM):
+        return
+    size = os.path.getsize(SIM)
+    if st['sim_pos'] is None or st['sim_pos'] > size:   # first run: start at the end, no backlog
+        st['sim_pos'] = size
+        save(st)
+        return
+    with open(SIM) as f:
+        f.seek(st['sim_pos'])
+        for line in f:
+            try:
+                s = json.loads(line)
+            except ValueError:
+                continue
+            if s.get('id') and s['id'] not in st['swaps']:
+                offer(st, s)
+        st['sim_pos'] = f.tell()
+    save(st)
+
+
+def run_cover(st, sid, frac, cb_msg):
+    rec = st['swaps'][sid]
+    d, target, rate = plan_of(rec['sim'])
+    target = int(target * frac)
+    try:
+        out = subprocess.run([sys.executable, os.path.join(HERE, 'hedge_exec.py'), d, str(target), repr(rate)],
+                             capture_output=True, text=True, timeout=3600)
+        res = json.loads(out.stdout.strip().splitlines()[-1]) if out.stdout.strip() else {'stop': out.stderr[-300:]}
+    except Exception as e:
+        res = {'stop': str(e)}
+    rec['status'] = 'covered'
+    rec['result'] = res
+    save(st)
+    print(time.strftime('%F %T'), 'cover', sid, d, target, res, flush=True)
+
+
+def on_callback(st, cq):
+    frm = str((cq.get('from') or {}).get('id'))
+    data = cq.get('data') or ''
+    msg = cq.get('message') or {}
+    if frm != CHAT or not data.startswith('h:'):
+        tg('answerCallbackQuery', callback_query_id=cq['id'], text='No autorizado')
+        return
+    _, sid, act = data.split(':', 2)
+    rec = st['swaps'].get(sid)
+    if not rec:
+        tg('answerCallbackQuery', callback_query_id=cq['id'], text='Swap desconocido')
+        return
+    if rec['status'] != 'offered':
+        tg('answerCallbackQuery', callback_query_id=cq['id'], text='Este swap ya se trató')
+        return
+    if act == 'no':
+        rec['status'] = 'ignored'
+        save(st)
+        tg('answerCallbackQuery', callback_query_id=cq['id'], text='Ignorado')
+        tg('editMessageReplyMarkup', chat_id=CHAT, message_id=msg.get('message_id'), reply_markup={'inline_keyboard': []})
+        return
+    if time.time() - rec['at'] > TTL:
+        tg('answerCallbackQuery', callback_query_id=cq['id'], text='Caducado: los precios ya no valen', show_alert=True)
+        return
+    if not RUNNING.acquire(blocking=False):
+        tg('answerCallbackQuery', callback_query_id=cq['id'], text='Hay otra cobertura en marcha; espera a que acabe', show_alert=True)
+        return
+    rec['status'] = 'running'
+    save(st)
+    tg('answerCallbackQuery', callback_query_id=cq['id'], text='Cubriendo…')
+    tg('editMessageReplyMarkup', chat_id=CHAT, message_id=msg.get('message_id'), reply_markup={'inline_keyboard': []})
+    tg('sendMessage', chat_id=CHAT, text=f"🚀 Cubriendo {'todo' if act == 'all' else 'la mitad'}… te voy avisando de cada cambio.",
+       reply_to_message_id=msg.get('message_id'))
+
+    def go():
+        try:
+            run_cover(st, sid, 1.0 if act == 'all' else 0.5, msg)
+        finally:
+            RUNNING.release()
+    threading.Thread(target=go, daemon=True).start()
+
+
+def main():
+    st = load()
+    print(time.strftime('%F %T'), 'hedge bot up', flush=True)
+    last_sim = 0
+    while True:
+        if time.time() - last_sim > 5:
+            try:
+                follow_sim(st)
+            except Exception as e:
+                print('sim:', e, file=sys.stderr, flush=True)
+            last_sim = time.time()
+        r = tg('getUpdates', offset=st['offset'], timeout=25, allowed_updates=['callback_query', 'message'])
+        for u in r.get('result') or []:
+            st['offset'] = u['update_id'] + 1
+            save(st)
+            if 'callback_query' in u:
+                try:
+                    on_callback(st, u['callback_query'])
+                except Exception as e:
+                    print('callback:', e, file=sys.stderr, flush=True)
+        if not r:
+            time.sleep(5)
+
+
+if __name__ == '__main__':
+    main()
