@@ -112,6 +112,20 @@ def offer(st, s):
     sim = (f"Simulado ahora: {s['n']} cambio(s), margen neto ≈ {s['netPct']:+.1f} %"
            + ('' if s.get('hedgeable') else f" (hoy solo cabe el {100 * s.get('frac', 0):.0f} % por su tope)"))
     if AUTO:
+        blocked = False
+        try:
+            sys.path.insert(0, HERE)
+            import hedge_exec
+            blocked = hedge_exec.own_offer_in_the_way(d)
+        except Exception:
+            pass
+        if blocked:
+            tg('sendMessage', chat_id=CHAT, text=f"{head}\n⏸️ La mejor oferta del exchange en ese lado es la tuya de maker, y no cubrimos contra ti mismo. "
+               f"Lo reintento en silencio cada {RETRY_S // 60} min durante {RETRY_FOR_S // 3600} h; si quieres que se cubra ya, quita o cambia tu oferta.")
+            st['swaps'][s['id']] = {'sim': s, 'msg': None, 'status': 'auto', 'at': int(time.time()), 'left': target,
+                                    'next': int(time.time()) + RETRY_S, 'quiet': True}
+            save(st)
+            return
         if s['netPct'] > 0:
             r = tg('sendMessage', chat_id=CHAT, text=f"{head}\n{sim}\n🤖 Cubriendo automáticamente; antes de pagar cada cambio se vuelve a comprobar que da beneficio en sats BTC.")
             st['swaps'][s['id']] = {'sim': s, 'msg': (r.get('result') or {}).get('message_id'), 'status': 'auto',
