@@ -111,6 +111,19 @@ def own_offer_in_the_way(direction):
     return False
 
 
+def liquidity_line():
+    """What PyBLØCK's desk still takes in the last 24 h, per direction, as one line."""
+    try:
+        i = api('info')
+        a = i.get('day_left_xbt') or i.get('avail_xbt') or {}
+        cap = i.get('day_xbt')
+        tail = f" de {fmt(cap)}" if cap else ''
+        return (f"💧 Liquidez de PyBLØCK (24 h): comprar BTC {fmt(a.get('buy_xbt', 0))}{tail} · "
+                f"vender BTC {fmt(a.get('sell_xbt', 0))}{tail} sats")
+    except Exception:
+        return ''
+
+
 def chunk(direction, xbt, rate, dry):
     """One exchange swap of `xbt` sats XBT. Returns the record, or raises."""
     if own_offer_in_the_way(direction):
@@ -213,11 +226,11 @@ def main():
         if direction == 'buy_xbt':
             tg(f"✅ Cobertura {n}: compraste {fmt(r['get'])} sats BTC por {fmt(r['pay'])} suits\n"
                f"Precio {r['price']:.6f} · ruta {r['route']} suits\n"
-               f"💰 Beneficio ≈ +{fmt(r['profit_btc'])} sats BTC")
+               f"💰 Beneficio ≈ +{fmt(r['profit_btc'])} sats BTC\n{liquidity_line()}")
         else:
             tg(f"✅ Cobertura {n}: vendiste {fmt(r['pay'])} sats BTC por {fmt(r['get'])} suits\n"
                f"Precio {r['price']:.6f} · ruta {r['route']} sats\n"
-               f"💰 Beneficio ≈ +{fmt(r['profit_btc'])} sats BTC")
+               f"💰 Beneficio ≈ +{fmt(r['profit_btc'])} sats BTC\n{liquidity_line()}")
         time.sleep(4)
     if not dry and n:
         verb = 'Compraste' if direction == 'buy_xbt' else 'Vendiste'
@@ -228,6 +241,9 @@ def main():
                f"• 💰 Beneficio total ≈ +{fmt(total_profit)} sats BTC")
         if stop:
             msg += f"\n⏸️ Parado: {stop}."
+        lq = liquidity_line()
+        if lq:
+            msg += f"\n{lq}"
         tg(msg)
     print(json.dumps({'chunks': n, 'xbt': done_xbt, 'pay': total_pay, 'get': total_get, 'profit_btc': total_profit, 'stop': stop}))
 

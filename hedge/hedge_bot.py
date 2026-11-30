@@ -111,6 +111,14 @@ def offer(st, s):
                 f"(comisión cobrada {s['bridgePct']:.1f} %).\n🧮 Cubrir = vender ~{fmt(target)} sats BTC en PyBLØCK para recuperar los suits")
     sim = (f"Simulado ahora: {s['n']} cambio(s), margen neto ≈ {s['netPct']:+.1f} %"
            + ('' if s.get('hedgeable') else f" (hoy solo cabe el {100 * s.get('frac', 0):.0f} % por su tope)"))
+    try:
+        sys.path.insert(0, HERE)
+        import hedge_exec
+        lq = hedge_exec.liquidity_line()
+        if lq:
+            sim += f"\n{lq}"
+    except Exception:
+        pass
     if AUTO:
         blocked = False
         try:
