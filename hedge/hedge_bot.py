@@ -50,6 +50,7 @@ REASONS = {
     'busy_you': 'ya hay una cotización nuestra abierta en el exchange',
     'rate': 'demasiadas cotizaciones seguidas; hay que esperar un poco',
     'too_small': 'la cantidad es menor que su mínimo por cambio',
+    'own_offer': 'la mejor oferta del libro es la tuya de maker y no cubrimos contra ti mismo; lo reintento',
 }
 RUNNING = threading.Lock()      # one cover at a time
 SAVE = threading.Lock()

@@ -92,8 +92,29 @@ def fmt(n):
     return f'{int(round(n)):,}'.replace(',', '.')
 
 
+def own_offer_in_the_way(direction):
+    """True when one of our own maker offers is the best on the side we would take: the exchange
+    would send our quote to it, and covering against ourselves only moves our coins around and pays
+    fees. Our maker ids: HEDGE_SELF_MAKERS (comma-separated) in the env file."""
+    mine = {x.strip() for x in env().get('HEDGE_SELF_MAKERS', '').split(',') if x.strip()}
+    if not mine:
+        return False
+    book, info = api('book'), api('info')
+    side, desk = (('bids', (info.get('rates') or {}).get('sell_xbt')) if direction == 'sell_xbt'
+                  else ('asks', (info.get('rates') or {}).get('buy_xbt')))
+    for lvl in book.get(side) or []:
+        if not any(m.get('id') in mine for m in lvl.get('makers') or []):
+            continue
+        p = lvl.get('price') or 0
+        if desk is None or (p > desk if direction == 'sell_xbt' else p < desk):
+            return True
+    return False
+
+
 def chunk(direction, xbt, rate, dry):
     """One exchange swap of `xbt` sats XBT. Returns the record, or raises."""
+    if own_offer_in_the_way(direction):
+        raise RuntimeError('own_offer')
     if direction == 'buy_xbt':       # receive XBT, pay SHA
         recv, pay = XBT, SHA
         inv = lncli(recv, 'addinvoice', '--amt', str(xbt), '--expiry', '1800', '--memo', '')['payment_request']
