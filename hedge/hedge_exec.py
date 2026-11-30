@@ -120,7 +120,9 @@ def chunk(direction, xbt, rate, dry):
         inv = lncli(recv, 'addinvoice', '--amt', str(xbt), '--expiry', '1800', '--memo', '')['payment_request']
     else:                            # receive SHA, pay XBT: the amount we receive is xbt*price
         info = api('info')
-        sha = int(xbt * info['rates']['sell_xbt'])
+        # we name the SHA-256 amount to receive; the XBT we pay is that over the price PLUS the
+        # exchange's network fee (~1 %), so leave room or a full-size chunk comes back too_large
+        sha = int(xbt * info['rates']['sell_xbt'] * 0.97)
         recv, pay = SHA, XBT
         inv = lncli(recv, 'addinvoice', '--amt', str(sha), '--expiry', '1800', '--memo', '')['payment_request']
     q = api('quote', {'dir': direction, 'invoice': inv, 'beta': '', 'mk': ''})
