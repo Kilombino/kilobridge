@@ -39,6 +39,15 @@ CHAT = str(C['HEDGE_CHAT_ID'])
 SIM = os.path.expanduser(C.get('HEDGE_SIM_LOG', '~/.local/state/bridge-watch/hedge-sim.jsonl'))
 TTL = int(C.get('HEDGE_BUTTON_TTL_S', '1800'))
 MIN_XBT = int(C.get('HEDGE_MIN_XBT', '100000'))
+REASONS = {
+    'noprice': 'el exchange no tiene precio ahora mismo (suele ser por volatilidad)',
+    'day_cap': 'el exchange ya ha llegado a su tope de 24 h en ese sentido',
+    'liquidity': 'el exchange no tiene liquidez suficiente ahora',
+    'busy': 'el exchange está ocupado',
+    'busy_you': 'ya hay una cotización nuestra abierta en el exchange',
+    'rate': 'demasiadas cotizaciones seguidas; hay que esperar un poco',
+    'too_small': 'la cantidad es menor que su mínimo por cambio',
+}
 RUNNING = threading.Lock()      # one cover at a time
 SAVE = threading.Lock()
 
@@ -139,8 +148,21 @@ def run_cover(st, sid, frac, cb_msg):
         res = json.loads(out.stdout.strip().splitlines()[-1]) if out.stdout.strip() else {'stop': out.stderr[-300:]}
     except Exception as e:
         res = {'stop': str(e)}
-    rec['status'] = 'covered'
     rec['result'] = res
+    if not res.get('chunks'):
+        # nothing was done: offer the buttons again so it can be retried
+        rec['status'] = 'offered'
+        rec['at'] = int(time.time())
+        save(st)
+        why = res.get('stop') or ''
+        why = REASONS.get(why.split(': ')[-1], why)
+        kb = {'inline_keyboard': [[{'text': '🔁 Reintentar todo', 'callback_data': f"h:{sid}:all"},
+                                   {'text': '½ La mitad', 'callback_data': f"h:{sid}:half"},
+                                   {'text': '❌ Ignorar', 'callback_data': f"h:{sid}:no"}]]}
+        tg('sendMessage', chat_id=CHAT, text=f"⏸️ No se ha cubierto nada: {why}. Puedes reintentarlo en un rato.",
+           reply_markup=kb)
+        return
+    rec['status'] = 'covered'
     save(st)
     print(time.strftime('%F %T'), 'cover', sid, d, target, res, flush=True)
 

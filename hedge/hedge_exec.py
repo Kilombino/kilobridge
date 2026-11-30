@@ -196,7 +196,7 @@ def main():
                f"Precio {r['price']:.6f} · ruta {r['route']} sats\n"
                f"💰 Beneficio ≈ +{fmt(r['profit_btc'])} sats BTC")
         time.sleep(4)
-    if not dry:
+    if not dry and n:
         verb = 'Compraste' if direction == 'buy_xbt' else 'Vendiste'
         msg = (f"📊 Cobertura terminada\n"
                f"• {n} cambio(s): {verb.lower()} {fmt(done_xbt)} sats BTC "
