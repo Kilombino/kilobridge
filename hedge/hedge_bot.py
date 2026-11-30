@@ -39,6 +39,9 @@ CHAT = str(C['HEDGE_CHAT_ID'])
 SIM = os.path.expanduser(C.get('HEDGE_SIM_LOG', '~/.local/state/bridge-watch/hedge-sim.jsonl'))
 TTL = int(C.get('HEDGE_BUTTON_TTL_S', '1800'))
 MIN_XBT = int(C.get('HEDGE_MIN_XBT', '100000'))
+AUTO = C.get('HEDGE_AUTO') == '1'                     # phase 3: cover on its own when it pays in sats BTC
+RETRY_S = int(C.get('HEDGE_RETRY_S', '900'))           # an incomplete automatic cover is retried this often…
+RETRY_FOR_S = int(C.get('HEDGE_RETRY_FOR_S', '21600'))  # …for this long after the swap
 REASONS = {
     'noprice': 'el exchange no tiene precio ahora mismo (suele ser por volatilidad)',
     'day_cap': 'el exchange ya ha llegado a su tope de 24 h en ese sentido',
@@ -107,6 +110,17 @@ def offer(st, s):
                 f"(comisión cobrada {s['bridgePct']:.1f} %).\n🧮 Cubrir = vender ~{fmt(target)} sats BTC en PyBLØCK para recuperar los suits")
     sim = (f"Simulado ahora: {s['n']} cambio(s), margen neto ≈ {s['netPct']:+.1f} %"
            + ('' if s.get('hedgeable') else f" (hoy solo cabe el {100 * s.get('frac', 0):.0f} % por su tope)"))
+    if AUTO:
+        if s['netPct'] > 0:
+            r = tg('sendMessage', chat_id=CHAT, text=f"{head}\n{sim}\n🤖 Cubriendo automáticamente; antes de pagar cada cambio se vuelve a comprobar que da beneficio en sats BTC.")
+            st['swaps'][s['id']] = {'sim': s, 'msg': (r.get('result') or {}).get('message_id'), 'status': 'auto',
+                                    'at': int(time.time()), 'left': target, 'next': 0}
+        else:
+            tg('sendMessage', chat_id=CHAT, text=f"{head}\n{sim}\n⏭️ Ahora no da beneficio en sats BTC: no se cubre (lo reintento un rato por si cambia el precio).")
+            st['swaps'][s['id']] = {'sim': s, 'msg': None, 'status': 'auto', 'at': int(time.time()), 'left': target,
+                                    'next': int(time.time()) + RETRY_S, 'quiet': True}
+        save(st)
+        return
     text = f"{head}\n{sim}\n⏳ Botones válidos {TTL // 60} min. Antes de pagar cada cambio se vuelve a comprobar que da beneficio."
     kb = {'inline_keyboard': [[{'text': '✅ Cubrir todo', 'callback_data': f"h:{s['id']}:all"},
                                {'text': '½ Cubrir la mitad', 'callback_data': f"h:{s['id']}:half"},
@@ -167,6 +181,41 @@ def run_cover(st, sid, frac, cb_msg):
     print(time.strftime('%F %T'), 'cover', sid, d, target, res, flush=True)
 
 
+def auto_tick(st):
+    """Phase 3: run the due automatic covers, one at a time; an incomplete one is retried quietly."""
+    now = time.time()
+    for sid, rec in list(st['swaps'].items()):
+        if rec.get('status') != 'auto' or rec.get('next', 0) > now:
+            continue
+        if now - rec['at'] > RETRY_FOR_S or rec['left'] < MIN_XBT:
+            rec['status'] = 'covered' if rec.get('done_xbt') else 'gave_up'
+            save(st)
+            continue
+        if not RUNNING.acquire(blocking=False):
+            return
+        try:
+            d, _, rate = plan_of(rec['sim'])
+            try:
+                out = subprocess.run([sys.executable, os.path.join(HERE, 'hedge_exec.py'), d, str(rec['left']), repr(rate)],
+                                     capture_output=True, text=True, timeout=3600)
+                res = json.loads(out.stdout.strip().splitlines()[-1]) if out.stdout.strip() else {'stop': out.stderr[-300:]}
+            except Exception as e:
+                res = {'stop': str(e)}
+            got = int(res.get('xbt') or 0)
+            rec['left'] = max(0, rec['left'] - got)
+            rec['done_xbt'] = rec.get('done_xbt', 0) + got
+            rec['profit_btc'] = rec.get('profit_btc', 0) + float(res.get('profit_btc') or 0)
+            rec.setdefault('runs', []).append({'t': int(time.time()), 'res': res})
+            rec['next'] = int(time.time()) + RETRY_S
+            if rec['left'] < MIN_XBT:
+                rec['status'] = 'covered'
+            save(st)
+            print(time.strftime('%F %T'), 'auto', sid, d, res, flush=True)
+        finally:
+            RUNNING.release()
+        return          # one per tick
+
+
 def on_callback(st, cq):
     frm = str((cq.get('from') or {}).get('id'))
     data = cq.get('data') or ''
@@ -220,6 +269,8 @@ def main():
             except Exception as e:
                 print('sim:', e, file=sys.stderr, flush=True)
             last_sim = time.time()
+            if AUTO:
+                threading.Thread(target=auto_tick, args=(st,), daemon=True).start()
         r = tg('getUpdates', offset=st['offset'], timeout=25, allowed_updates=['callback_query', 'message'])
         for u in r.get('result') or []:
             st['offset'] = u['update_id'] + 1
