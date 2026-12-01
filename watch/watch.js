@@ -59,7 +59,7 @@ const SHA = env.SHA_UNIT || 'sats SHA-256';        // its units
 const OWN = env.OWN_UNIT || 'sats';                // the units the bridge is paid in
 const PRICE = env.PRICE_UNIT || 'SHA-256 per coin';
 // USDT value of each swap, from NonKYC's last prices: the market tickers of the two coins.
-const USDT_OWN = env.USDT_TICKER_OWN || '';         // e.g. BTCB2_USDT; empty = no USDT line
+const USDT_OWN = env.USDT_TICKER_OWN || '';         // e.g. XBT_USDT; empty = no USDT line
 const USDT_SHA = env.USDT_TICKER_SHA || 'BTC_USDT';
 const OWN_COIN = env.OWN_COIN || 'coin';            // names for those prices
 const SHA_COIN = env.SHA_COIN || 'SHA-256 coin';
@@ -219,11 +219,19 @@ async function swaps() {
   return last;
 }
 
+// NonKYC renamed BTCB2 to XBT on 1 Dec 2026 (same market); the old symbol stays as a last
+// resort in case they revert (meanwhile it answers {} or 400).
+const nonkycSymbols = (sym) => [...new Set([sym, sym.replace(/^XBT([_/])/, 'BTCB2$1')])];
+
 async function lastUsdt(ticker) {
-  const r = await fetch(`https://api.nonkyc.io/api/v2/ticker/${ticker}`, { signal: AbortSignal.timeout(10_000) });
-  const p = Number((await r.json()).last_price);
-  if (!(p > 0)) throw new Error(`no price for ${ticker}`);
-  return p;
+  for (const t of nonkycSymbols(ticker)) {
+    try {
+      const r = await fetch(`https://api.nonkyc.io/api/v2/ticker/${t}`, { signal: AbortSignal.timeout(10_000) });
+      const p = Number((await r.json()).last_price);
+      if (p > 0) return p;
+    } catch (e) { /* next symbol */ }
+  }
+  throw new Error(`no price for ${ticker}`);
 }
 
 // The SHA-256 coin's price from the big markets (the median of three), since NonKYC's BTC_USDT
@@ -542,18 +550,24 @@ async function prices() {
 // The page's price chart: NonKYC's hourly candles of the market the bridge prices from (its
 // coin in the other chain's coin), last 48 hours, next to prices.json. Every 5 minutes.
 const CHART = env.CHART_FILE || path.join(path.dirname(LIMITS), 'chart.json');
-const CHART_MARKET = env.CHART_MARKET || 'BTCB2_BTC';
+const CHART_MARKET = env.CHART_MARKET || 'XBT_BTC';
 let chartAt = 0;
 async function chart() {
   if (!CHART_MARKET || Date.now() - chartAt < 5 * 60_000) return;
   const to = Math.floor(Date.now() / 1000);
-  const url = `https://api.nonkyc.io/api/v2/market/candles?symbol=${encodeURIComponent(CHART_MARKET)}&resolution=60&from=${to - 48 * 3600}&to=${to}`;
-  const r = await fetch(url, { signal: AbortSignal.timeout(15_000) });
-  if (!r.ok) throw new Error(`candles HTTP ${r.status}`);
-  const j = await r.json();
-  const bars = (j.bars || []).filter(b => Number.isFinite(b.time) && b.close > 0)
-    .map(b => [b.time, +b.open, +b.high, +b.low, +b.close, +b.volume || 0]).slice(-48);
-  if (bars.length < 2) throw new Error('candles: no data');
+  let bars = [], err = 'candles: no data';
+  for (const m of nonkycSymbols(CHART_MARKET)) {
+    const url = `https://api.nonkyc.io/api/v2/market/candles?symbol=${encodeURIComponent(m)}&resolution=60&from=${to - 48 * 3600}&to=${to}`;
+    try {
+      const r = await fetch(url, { signal: AbortSignal.timeout(15_000) });
+      if (!r.ok) { err = `candles HTTP ${r.status}`; continue; }
+      const j = await r.json();
+      bars = (j.bars || []).filter(b => Number.isFinite(b.time) && b.close > 0)
+        .map(b => [b.time, +b.open, +b.high, +b.low, +b.close, +b.volume || 0]).slice(-48);
+    } catch (e) { err = e.message; }
+    if (bars.length >= 2) break;
+  }
+  if (bars.length < 2) throw new Error(err);
   const c = { updated: Date.now(), market: CHART_MARKET, source: 'NonKYC', bars };
   fs.writeFileSync(CHART + '.tmp', JSON.stringify(c), { mode: 0o644 });
   fs.chmodSync(CHART + '.tmp', 0o644);
