@@ -52,8 +52,9 @@ REASONS = {
     'too_small': 'la cantidad es menor que su mínimo por cambio',
     'own_offer': 'la mejor oferta del libro es la tuya de maker y no cubrimos contra ti mismo; lo reintento',
 }
-RUNNING = threading.Lock()      # one cover at a time
+RUNNING = threading.Lock()      # one cover at a time (bridge and pool: PyBLØCK takes one open quote per client)
 SAVE = threading.Lock()
+POOL = None                     # Kiloexchange pool hedging (pool_hook.py), set up in main()
 
 
 def tg(method, **params):
@@ -243,6 +244,9 @@ def on_callback(st, cq):
     frm = str((cq.get('from') or {}).get('id'))
     data = cq.get('data') or ''
     msg = cq.get('message') or {}
+    if frm == CHAT and data.startswith('p:') and POOL:
+        POOL.on_callback(cq)
+        return
     if frm != CHAT or not data.startswith('h:'):
         tg('answerCallbackQuery', callback_query_id=cq['id'], text='No autorizado')
         return
@@ -282,10 +286,19 @@ def on_callback(st, cq):
 
 
 def main():
+    global POOL
     st = load()
-    print(time.strftime('%F %T'), 'hedge bot up', flush=True)
+    try:
+        sys.path.insert(0, HERE)
+        import pool_hook
+        POOL = pool_hook.Pool(C, tg, CHAT, RUNNING)
+    except Exception as e:
+        print('pool hedging off:', e, file=sys.stderr, flush=True)
+    print(time.strftime('%F %T'), 'hedge bot up', '(+ Kiloexchange pool)' if POOL and POOL.on else '', flush=True)
     last_sim = 0
     while True:
+        if POOL and POOL.due():
+            threading.Thread(target=POOL.tick, daemon=True).start()
         if time.time() - last_sim > 5:
             try:
                 follow_sim(st)
