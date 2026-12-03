@@ -214,6 +214,15 @@ def auto_tick(st):
         if now - rec['at'] > RETRY_FOR_S or rec['left'] < MIN_XBT:
             rec['status'] = 'covered' if rec.get('done_xbt') else 'gave_up'
             save(st)
+            # 3 Dec 2026: close every automatic cover with a message (it used to end in silence)
+            if rec['status'] == 'gave_up':
+                tg('sendMessage', chat_id=CHAT, text=(
+                    f"⏹️ Cobertura del swap {sid[:8]} abandonada: en {RETRY_FOR_S // 3600} h nunca dio beneficio en sats BTC, "
+                    f"así que no se ha cambiado nada ({fmt(rec['left'])} sats BTC sin cubrir)."))
+            elif rec['left'] >= MIN_XBT:
+                tg('sendMessage', chat_id=CHAT, text=(
+                    f"⏹️ Cobertura del swap {sid[:8]} cerrada a medias: cubiertos {fmt(rec.get('done_xbt', 0))} sats BTC "
+                    f"(beneficio {rec.get('profit_btc', 0):+,.0f} sats BTC); {fmt(rec['left'])} sin cubrir porque el resto no daba beneficio.".replace(',', '.')))
             continue
         if not RUNNING.acquire(blocking=False):
             return
@@ -226,6 +235,12 @@ def auto_tick(st):
             except Exception as e:
                 res = {'stop': str(e)}
             got = int(res.get('xbt') or 0)
+            if not got and not rec.get('told_wait'):
+                rec['told_wait'] = True
+                why = str(res.get('stop') or '').replace('not profitable now', 'ahora no da beneficio').replace('worth', 'vale').replace('vs cost', 'y cuesta')
+                tg('sendMessage', chat_id=CHAT, text=(
+                    f"⏸️ Cobertura del swap {sid[:8]} en espera: al volver a comprobar justo antes de pagar, {why} (sats BTC). "
+                    f"No se ha cambiado nada. Lo reintento cada {RETRY_S // 60} min durante {RETRY_FOR_S // 3600} h y te aviso del resultado."))
             rec['left'] = max(0, rec['left'] - got)
             rec['done_xbt'] = rec.get('done_xbt', 0) + got
             rec['profit_btc'] = rec.get('profit_btc', 0) + float(res.get('profit_btc') or 0)
