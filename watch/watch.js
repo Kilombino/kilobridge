@@ -91,9 +91,10 @@ const M = {
     low: (o, r) => `🟠 The ${CHAIN} node's outbound is down to ${o} ${SHA}, under the ${r} reserve. The web stops quoting until it is back.`,
     ok: (o) => `🟢 The ${CHAIN} node's outbound is above the reserve again (${o} ${SHA}).`,
     test: '🧪 Bridge watcher test: from now on you hear about every swap here.', off: 'disabled',
-    you: 'you', peer: 'the peer',
+    you: 'you', peer: 'the peer', kw: 'Kilowallet', privCh: 'private channel', privNode: 'private node',
     spStart: (a, who, l, r, cap, fee, our) => ['🔀 Channel resize started', `Channel with ${a}, started by ${who}.`,
       `Change to your balance ${l}, to the peer's ${r} ${OWN}. New capacity: ${cap} ${OWN}.`, `Fee: ${fee} ${OWN} (${our} yours).`],
+    spOnChainShort: (n) => `⛓️ Already on chain; it counts after ${n} confirmations.`,
     spOnChain: (a, n) => `⛓️ The resize of the channel with ${a} is on chain; it counts after ${n} confirmations.`,
     spLocked: (a, l, r, nl, nr, cap) => ['✅ Channel resized', `Channel with ${a}: your balance changed ${l}, the peer's ${r} ${OWN}.`,
       `Now: yours ${nl}, the peer's ${nr} ${OWN}; capacity ${cap} ${OWN}.`],
@@ -128,9 +129,10 @@ const M = {
     low: (o, r) => `🟠 La salida del nodo ${CHAIN} ha bajado a ${o} ${SHA}, por debajo de la reserva de ${r}. La web deja de cotizar hasta que se reponga.`,
     ok: (o) => `🟢 La salida del nodo ${CHAIN} vuelve a estar por encima de la reserva (${o} ${SHA}).`,
     test: '🧪 Prueba del vigilante del bridge: a partir de ahora te aviso aquí de cada cambio.', off: 'desactivado',
-    you: 'ti', peer: 'el otro nodo',
+    you: 'ti', peer: 'el otro nodo', kw: 'Kilowallet', privCh: 'canal privado', privNode: 'nodo privado',
     spStart: (a, who, l, r, cap, fee, our) => ['🔀 Redimensionado de canal empezado', `Canal con ${a}, empezado por ${who}.`,
       `Cambio en tu saldo ${l}, en el del otro ${r} ${OWN}. Capacidad nueva: ${cap} ${OWN}.`, `Comisión: ${fee} ${OWN} (${our} tuyos).`],
+    spOnChainShort: (n) => `⛓️ Ya está en cadena; cuenta a las ${n} confirmaciones.`,
     spOnChain: (a, n) => `⛓️ El redimensionado del canal con ${a} ya está en cadena; cuenta a las ${n} confirmaciones.`,
     spLocked: (a, l, r, nl, nr, cap) => ['✅ Canal redimensionado', `Canal con ${a}: tu saldo cambia ${l}, el del otro ${r} ${OWN}.`,
       `Ahora: tu saldo ${nl}, el del otro ${nr} ${OWN}; capacidad ${cap} ${OWN}.`],
@@ -142,6 +144,24 @@ const M = {
 }[LANG];
 const EVERY_MS = 20_000;
 const SPLICES = env.WATCH_SPLICES !== '0';
+// Names for peers that announce none (private phones): {pubkey: "name"}, kept by the operator.
+const PEER_NAMES = env.PEER_NAMES_FILE || path.join(env.HOME, '.config/bridge-watch/peer-names.json');
+// Kilowallet nodes this node knows: those that ever bought inbound from kilo-lsp (its state and backups).
+const LSP_DIR = env.KILO_LSP_DIR || path.join(env.HOME, '.config/kilo-lsp');
+function peerNames() { try { return JSON.parse(fs.readFileSync(PEER_NAMES, 'utf8')); } catch { return {}; } }
+let kwCache = { at: 0, set: new Set() };
+function kilowallets() {
+  if (Date.now() - kwCache.at < 600_000) return kwCache.set;
+  const set = new Set();
+  try {
+    for (const f of fs.readdirSync(LSP_DIR).filter(f => f.startsWith('state.json'))) {
+      const m = fs.readFileSync(path.join(LSP_DIR, f), 'utf8').match(/"pubkey":\s*"(0[23][0-9a-f]{64})"/g) || [];
+      for (const x of m) set.add(x.slice(-67, -1));
+    }
+  } catch {}
+  kwCache = { at: Date.now(), set };
+  return set;
+}
 const SPLICE_EVERY = 3; // ticks: once a minute
 // What the web page needs to enforce the caps, without access to the node.
 const LIMITS = env.LIMITS_FILE || '/srv/bridge-limits/limits.json';
@@ -497,13 +517,25 @@ async function splices(st) {
     // The peer's name, then the start of its key; names that are only the key, or lnd's lookup error, are not names.
     const alias = (c.peer_alias || '').trim();
     const named = alias && !/^unable to lookup/.test(alias) && !c.remote_pubkey.startsWith(alias.toLowerCase());
-    const who = named ? `${alias.slice(0, 40)} (${c.remote_pubkey.slice(0, 16)})` : c.remote_pubkey.slice(0, 16);
+    const pk16 = c.remote_pubkey.slice(0, 16);
+    const nick = (peerNames()[c.remote_pubkey] || '').trim().slice(0, 40);
+    const isKw = kilowallets().has(c.remote_pubkey);
+    let who = named ? `${alias.slice(0, 40)} (${pk16})`
+      : nick ? `${nick}${isKw ? ` · ${M.kw}` : ''} (${pk16})`
+      : isKw ? `${M.kw} ${pk16}` : c.private ? `${M.privNode} ${pk16}` : pk16;
+    if (c.private) who += `, ${M.privCh}`;
     const p = c.pending_splice;
     if (p && p.state) {
       const id = p.txid || p.new_channel_point || p.state;
       if (!first && !k.started) {
-        await tell(M.spStart(who, p.initiator === 'INITIATOR_LOCAL' ? M.you : M.peer, signed(p.local_delta_sat),
-          signed(p.remote_delta_sat), plain(p.new_capacity_sat), plain(p.fee_sat), plain(p.our_fee_sat)).join('\n'));
+        const lines = M.spStart(who, p.initiator === 'INITIATOR_LOCAL' ? M.you : M.peer, signed(p.local_delta_sat),
+          signed(p.remote_delta_sat), plain(p.new_capacity_sat), plain(p.fee_sat), plain(p.our_fee_sat));
+        // Already on chain when first seen: one message, not two.
+        if (p.txid && ['broadcast', 'confirmed'].includes(p.state)) {
+          lines.push(M.spOnChainShort(p.lock_depth || 6), `Tx: ${p.txid}`);
+          k.onChain = p.txid;
+        }
+        await tell(lines.join('\n'));
       }
       k.started = true;
       if (p.txid && ['broadcast', 'confirmed'].includes(p.state) && k.onChain !== p.txid) {
