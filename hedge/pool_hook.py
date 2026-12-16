@@ -102,6 +102,11 @@ class Pool:
             self._offer(key, k, p)
         elif p['action'] != 'propose' and k['status'] == 'new':
             k['status'] = 'informed'
+            if p.get('auto'):
+                # automatic mode (Kilombino, 16 Dec 2026): it tries and only speaks when it hedges
+                k['at'] = int(time.time())
+                _save(self.st)
+                return
             k['at'] = int(time.time())
             _save(self.st)
             why = {'too_costly': 'ahora cubrir costaría más de lo permitido',
