@@ -293,8 +293,13 @@ def chunk_paperclip(direction, want_xbt, rate, dry):
     if q.get('error'):
         raise RuntimeError(f"paperclip quote: {q['error']}")
     dec = lncli(pay, 'decodepayreq', q['hold_invoice'])
-    if int(dec['num_satoshis']) != int(q['pay_sat']) or dec.get('payment_hash') != phash:
-        raise RuntimeError('paperclip: hold invoice does not match (amount or hash); not paid')
+    # its pay_sat is the hold's msat rounded UP (Kilobridge: ceil(incoming_msat / 1000)), so the hold
+    # may be a fraction of a sat under it, never over
+    msat = int(dec.get('num_msat') or int(dec['num_satoshis']) * 1000)
+    if not (int(q['pay_sat']) * 1000 - 1000 < msat <= int(q['pay_sat']) * 1000):
+        raise RuntimeError(f"paperclip: hold amount {msat} msat vs quoted {q['pay_sat']} sats; not paid")
+    if dec.get('payment_hash') != phash:
+        raise RuntimeError('paperclip: hold invoice hash is not ours; not paid')
     worth, cost = worth_cost(int(q['pay_sat']))
     if worth - cost <= 0:
         raise RuntimeError(f'not profitable now (worth {worth:.0f} vs cost {cost:.0f}); quote left to expire')
