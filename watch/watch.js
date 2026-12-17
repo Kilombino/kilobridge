@@ -102,6 +102,11 @@ const M = {
     spHow: { aborted: 'called off', dead: 'one of its coins was spent elsewhere' }, spPeerSaid: 'the peer says',
     spRejected: (a, why) => `🟠 The resize transaction of the channel with ${a} was rejected by the node: ${why}. Look at it: lncli listchannels`,
     spUnknown: (a) => `🚨 The funding output of the channel with ${a} was spent by a transaction this node doesn't recognise. Its link is down; look at it now.`,
+    clWaiting: (a, cap, mine) => `🟠 The channel with ${a} is closing (capacity ${cap}, yours ${mine} ${OWN}); the closing transaction is not confirmed yet.`,
+    clForce: (a, cap, mine, h, left) => `🔴 Force close of the channel with ${a} (capacity ${cap} ${OWN}). Your ${mine} ${OWN} come back to your on-chain wallet at block ${h} (${left} blocks from now); nothing to do.`,
+    clDone: (a, how, who, mine) => `⚫ Channel with ${a} closed: ${how}${who ? `, started by ${who}` : ''}. ${mine} ${OWN} came back to you.`,
+    clHow: { COOPERATIVE_CLOSE: 'cooperative', LOCAL_FORCE_CLOSE: 'force close by this node', REMOTE_FORCE_CLOSE: 'force close by the peer', BREACH_CLOSE: 'BREACH (the peer published an old state)', FUNDING_CANCELED: 'opening canceled', ABANDONED: 'abandoned' },
+    clWho: { INITIATOR_LOCAL: 'you', INITIATOR_REMOTE: 'the peer', INITIATOR_BOTH: 'both' },
   },
   es: {
     settled: (o, i, f, sp, r) => ['✅ Cambio hecho en tu bridge', `Pagaste ${o} ${SHA} y te han llegado ${i} ${OWN}.`,
@@ -140,6 +145,11 @@ const M = {
     spHow: { aborted: 'se ha cancelado', dead: 'una de sus monedas se gastó en otra transacción' }, spPeerSaid: 'el otro nodo dice',
     spRejected: (a, why) => `🟠 El nodo ha rechazado la transacción del redimensionado del canal con ${a}: ${why}. Míralo: lncli listchannels`,
     spUnknown: (a) => `🚨 La salida de financiación del canal con ${a} se ha gastado con una transacción que el nodo no reconoce. Su enlace está caído: míralo ya.`,
+    clWaiting: (a, cap, mine) => `🟠 Se está cerrando el canal con ${a} (capacidad ${cap}, tuyos ${mine} ${OWN}); la transacción de cierre aún no confirma.`,
+    clForce: (a, cap, mine, h, left) => `🔴 Cierre forzoso del canal con ${a} (capacidad ${cap} ${OWN}). Tus ${mine} ${OWN} vuelven a tu monedero on-chain en el bloque ${h} (faltan ${left} bloques); no hay que hacer nada.`,
+    clDone: (a, how, who, mine) => `⚫ Canal con ${a} cerrado: ${how}${who ? `, lo inició ${who}` : ''}. Te han vuelto ${mine} ${OWN}.`,
+    clHow: { COOPERATIVE_CLOSE: 'cooperativo', LOCAL_FORCE_CLOSE: 'forzoso por tu nodo', REMOTE_FORCE_CLOSE: 'forzoso por el otro', BREACH_CLOSE: 'TRAMPA (el otro publicó un estado viejo)', FUNDING_CANCELED: 'apertura cancelada', ABANDONED: 'abandonado' },
+    clWho: { INITIATOR_LOCAL: 'tú', INITIATOR_REMOTE: 'el otro', INITIATOR_BOTH: 'los dos' },
   },
 }[LANG];
 const EVERY_MS = 20_000;
@@ -198,7 +208,8 @@ function rest(p) {
     req.end();
   });
 }
-const PATHS = { 'bridge status': '/v2/bridge/status', 'bridge info': '/v2/bridge/info', listchannels: '/v1/channels?peer_alias_lookup=true' };
+const PATHS = { 'bridge status': '/v2/bridge/status', 'bridge info': '/v2/bridge/info', listchannels: '/v1/channels?peer_alias_lookup=true',
+  pendingchannels: '/v1/channels/pending', closedchannels: '/v1/channels/closed' };
 const lncli = (...a) => REST ? rest(PATHS[a.join(' ')]) : lncliExec(...a);
 
 async function tell(text, replyMarkup) {
@@ -569,6 +580,49 @@ async function splices(st) {
   }
 }
 
+// Channel closes of this node (17 Dec 2026: a force close went by without a word): closing,
+// force-closed (when the coins come back), and closed. The first run only learns what is there.
+async function peerName(pub) {
+  const nick = (peerNames()[pub] || '').trim().slice(0, 40);
+  if (nick) return `${nick} (${pub.slice(0, 16)})`;
+  try {
+    const n = await (REST ? rest(`/v1/graph/node/${pub}?include_channels=false`) : lncliExec('getnodeinfo', '--pub_key', pub));
+    const a = ((n.node || {}).alias || '').trim().slice(0, 40);
+    if (a && !pub.startsWith(a.toLowerCase())) return `${a} (${pub.slice(0, 16)})`;
+  } catch { /* the key alone */ }
+  return pub.slice(0, 16);
+}
+async function closes(st) {
+  // learn into a copy and keep it only when the whole pass went through: a failed first pass must
+  // not leave an empty list behind (that told every old close as new, 17 Dec 2026)
+  const first = !st.closes;
+  const k = first ? {} : st.closes;
+  const p = await lncli('pendingchannels');
+  for (const w of p.waiting_close_channels || []) {
+    const c = w.channel || {}, key = 'w:' + c.channel_point;
+    if (!k[key] && !first) await tell(M.clWaiting(await peerName(c.remote_node_pub), plain(c.capacity), plain(c.local_balance)));
+    k[key] = Date.now();
+  }
+  for (const f of p.pending_force_closing_channels || []) {
+    const c = f.channel || {}, key = 'f:' + c.channel_point;
+    if (!k[key] && !first) {
+      const h = Number(f.maturity_height) || 0;
+      await tell(M.clForce(await peerName(c.remote_node_pub), plain(c.capacity), plain(f.limbo_balance || c.local_balance), h ? plain(h) : '?', f.blocks_til_maturity != null ? plain(Math.max(0, Number(f.blocks_til_maturity))) : '?')
+        + (f.closing_txid ? `\nTx: ${f.closing_txid}` : ''));
+    }
+    k[key] = Date.now();
+  }
+  for (const c of (await lncli('closedchannels')).channels || []) {
+    const key = 'c:' + c.channel_point;
+    if (!k[key] && !first) {
+      await tell(M.clDone(await peerName(c.remote_pubkey), M.clHow[c.close_type] || c.close_type, M.clWho[c.close_initiator] || '', plain(c.settled_balance || 0))
+        + (c.closing_tx_hash ? `\nTx: ${c.closing_tx_hash}` : ''));
+    }
+    k[key] = Date.now();
+  }
+  if (first) st.closes = k;
+}
+
 // The two coins' USDT prices, as the markets have them (no fee), for the page to show.
 async function prices() {
   if (!USDT_OWN) return;
@@ -633,6 +687,9 @@ async function chart() {
     }
     if (SPLICES && once) {
       try { await splices(st); save(st); } catch (e) { console.error(new Date().toISOString(), 'splices:', e.message); }
+    }
+    if (once) {
+      try { await closes(st); save(st); } catch (e) { console.error(new Date().toISOString(), 'closes:', e.message); }
     }
     await new Promise(r => setTimeout(r, EVERY_MS));
   }
