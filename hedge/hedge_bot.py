@@ -94,7 +94,8 @@ def plan_of(s):
         # the bridge paid out XBT and received suits: buy the XBT back
         return 'buy_xbt', int(s['paidOut']), s['received'] / s['paidOut']
     # the bridge received XBT and paid out suits: sell just enough XBT to get the suits back
-    price = (s.get('desk') or {}).get('sell') or s.get('price')
+    # the chosen venue's all-in price (PyBLØCK or Paperclip, 17 Dec 2026); older records: PyBLØCK's desk
+    price = s.get('price') if s.get('venue') else ((s.get('desk') or {}).get('sell') or s.get('price'))
     target = math.ceil(s['paidOut'] / price) if price else int(s['received'])
     return 'sell_xbt', min(target, int(s['received'])), s['paidOut'] / s['received']
 
@@ -104,14 +105,16 @@ def offer(st, s):
     if target < MIN_XBT:
         return
     when = time.strftime('%H:%M', time.localtime(int(s['ts'] / 1000)))
+    venue = {'pyblock': 'PyBLØCK', 'paperclip': 'Paperclip'}.get(s.get('venue') or 'pyblock')
     if s['dir'] == 'toBLAKE2b':
         head = (f"⚡ Swap del bridge ({when}): te pagaron {fmt(s['received'])} suits y pagaste {fmt(s['paidOut'])} sats BTC "
-                f"(comisión cobrada {s['bridgePct']:.1f} %).\n🧮 Cubrir = comprar {fmt(target)} sats BTC en PyBLØCK")
+                f"(comisión cobrada {s['bridgePct']:.1f} %).\n🧮 Cubrir = comprar {fmt(target)} sats BTC en {venue}")
     else:
         head = (f"⚡ Swap del bridge ({when}): te pagaron {fmt(s['received'])} sats BTC y pagaste {fmt(s['paidOut'])} suits "
-                f"(comisión cobrada {s['bridgePct']:.1f} %).\n🧮 Cubrir = vender ~{fmt(target)} sats BTC en PyBLØCK para recuperar los suits")
+                f"(comisión cobrada {s['bridgePct']:.1f} %).\n🧮 Cubrir = vender ~{fmt(target)} sats BTC en {venue} para recuperar los suits")
     sim = (f"Simulado ahora: {s['n']} cambio(s), margen neto ≈ {s['netPct']:+.1f} %"
-           + ('' if s.get('hedgeable') else f" (hoy solo cabe el {100 * s.get('frac', 0):.0f} % por su tope)"))
+           + ('' if s.get('hedgeable') else f" (hoy solo cabe el {100 * s.get('frac', 0):.0f} % por su tope)")
+           + (f" · en {({'pyblock': 'PyBLØCK', 'paperclip': 'Paperclip'}).get(s['alt']['venue'])}: {s['alt']['netPct']:+.1f} %" if s.get('alt') else ''))
     try:
         sys.path.insert(0, HERE)
         import hedge_exec

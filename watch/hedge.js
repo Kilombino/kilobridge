@@ -22,6 +22,9 @@
 //   HEDGE_TZ           day of the daily summary            (default: Europe/Madrid)
 //   HEDGE_SUMMARY_HOUR hour of the daily summary           (default: 21)
 //   HEDGE_BUTTONS      1 adds the decision buttons to the swap message (phase 2; default: off)
+//   HEDGE_PC_API       Paperclip Bridge's API, the second venue (default: https://lightning.paperclip-xbt.xyz/bridge/api;
+//                      "0" leaves it out). A Kilobridge instance: /info?direction= gives rate, spread,
+//                      min_sat/max_sat in units of what it pays out; it costs ceil(out / rate * (1 + spread)).
 'use strict';
 const fs = require('fs');
 const path = require('path');
@@ -37,6 +40,8 @@ const SUMMARY_HOUR = Number(env.HEDGE_SUMMARY_HOUR || 21);
 const ON = env.HEDGE_SIM !== '0';
 const BUTTONS = env.HEDGE_BUTTONS === '1';
 const BUTTON_TTL_S = 300;
+const PC_API = env.HEDGE_PC_API === '0' ? null : (env.HEDGE_PC_API || 'https://lightning.paperclip-xbt.xyz/bridge/api');
+const VENUE = { pyblock: 'PyBLØCK', paperclip: 'Paperclip' };
 
 // ---- the plan (pure) ----
 
@@ -118,6 +123,34 @@ function planHedge({ side, target, srcs, routePct = ROUTE_PCT }) {
   };
 }
 
+// The same plan on Paperclip Bridge: it pays out what we name (SHA-256 sats for sell_xbt, the
+// toSHA256 side; XBT sats for buy_xbt, toBLAKE2b) for ceil(out / rate * (1 + spread)) of the other
+// coin, in payments between min_sat and max_sat of the payout. info: its /info for that direction.
+function planPaperclip({ side, target, info, routePct = ROUTE_PCT }) {
+  const empty = { side, target, swaps: [], n: 0, got: 0, paid: 0, exchangeFee: 0, route: 0, price: null, full: false, frac: 0 };
+  if (!info || !info.open || !(Number(info.rate) > 0)) return { ...empty, why: (info && info.status) || 'closed' };
+  const rate = Number(info.rate), sp = Number(info.spread) || 0;
+  const min = Number(info.min_sat) || 1, max = Number(info.max_sat) || Infinity;
+  const swaps = [];
+  let got = 0;
+  while (got < target) {
+    let g = Math.min(target - got, max);
+    if (g < min) g = min;                       // over-hedged a little, like the PyBLØCK plan
+    const pay = Math.ceil(g / rate * (1 + sp));
+    swaps.push({ src: 'paperclip', xbt: side === 'sell_xbt' ? pay : g, price: side === 'sell_xbt' ? g / pay : pay / g, get: g, pay,
+      fee: Math.round(pay - g / rate) });
+    got += g;
+    if (swaps.length > 50) break;
+  }
+  const paid = swaps.reduce((a, w) => a + w.pay, 0);
+  const xbt = swaps.reduce((a, w) => a + w.xbt, 0);
+  return {
+    side, target, swaps, n: swaps.length, got, paid, exchangeFee: swaps.reduce((a, w) => a + w.fee, 0),
+    route: Math.ceil(paid * routePct / 100), price: xbt ? (side === 'sell_xbt' ? got : paid) / xbt : null,
+    full: got >= target, frac: target > 0 ? Math.min(1, got / target) : 0, spread: sp,
+  };
+}
+
 // A settled bridge swap against its hedge. received/paidOut in sats of each coin; the bridge's fee
 // is what it earned in the coin it was paid in. The net is in that coin too: what came in, less
 // what the hedge paid out (and its routing), plus any excess the hedge brought back, valued at its
@@ -142,6 +175,13 @@ async function getJson(a) {
   if (!r.ok) throw new Error(`exchange ${a}: HTTP ${r.status}`);
   return r.json();
 }
+async function paperclipInfo(side) {
+  if (!PC_API) return null;
+  const dir = side === 'sell_xbt' ? 'toSHA256' : 'toBLAKE2b';
+  const r = await fetch(`${PC_API}/info?direction=${dir}`, { signal: AbortSignal.timeout(8_000), headers: { accept: 'application/json' } });
+  if (!r.ok) throw new Error(`paperclip info: HTTP ${r.status}`);
+  return r.json();
+}
 async function snapshotBook() {
   const [info, book] = await Promise.all([getJson('info'), getJson('book').catch(() => null)]);
   return { ts: Date.now(), info, book };
@@ -160,14 +200,30 @@ async function simulate(r, dir, snap) {
   const rate = Number(r.rate);
   const bridgeFee = rate > 0 ? inc - out / rate : 0;
   const side = dir === 'toSHA256' ? 'sell_xbt' : 'buy_xbt';
-  snap = snap || await snapshotBook();
-  const srcs = sources(side, snap.info, snap.book);
-  const plan = planHedge({ side, target: out, srcs });
-  const res = compare({ dir, received: inc, paidOut: out, bridgeFee, plan });
+  // both venues; the one that hedges it all, then the better net. One that cannot be read is left out.
+  const [pyb, pc] = await Promise.all([
+    (snap ? Promise.resolve(snap) : snapshotBook()).catch(() => null),
+    paperclipInfo(side).catch(() => null),
+  ]);
+  if (!pyb && !pc) throw new Error('no venue answered');
+  snap = pyb || { info: null, book: null };
+  const cands = [];
+  if (pyb) {
+    const plan = planHedge({ side, target: out, srcs: sources(side, pyb.info, pyb.book) });
+    cands.push({ venue: 'pyblock', plan, res: compare({ dir, received: inc, paidOut: out, bridgeFee, plan }) });
+  }
+  if (pc) {
+    const plan = planPaperclip({ side, target: out, info: pc });
+    if (plan.n) cands.push({ venue: 'paperclip', plan, res: compare({ dir, received: inc, paidOut: out, bridgeFee, plan }) });
+  }
+  if (!cands.length) throw new Error('no venue can hedge it now');
+  cands.sort((a, b) => (b.res.hedgeable - a.res.hedgeable) || (b.res.net - a.res.net));
+  const { venue, plan, res } = cands[0];
+  const alt = cands[1] ? { venue: cands[1].venue, net: cands[1].res.net, netPct: cands[1].res.netPct, hedgeable: cands[1].res.hedgeable } : null;
   const id = `${String(r.hash).slice(0, 12)}${String(r.created || '').replace(/\D/g, '').slice(-6)}`;
   return {
     ts: Date.now(), id, hash: String(r.hash).slice(0, 16), settled: r.updated || r.created, ...res,
-    side, n: plan.n, got: plan.got, paidExchange: plan.paid, exchangeFee: plan.exchangeFee, route: plan.route,
+    venue, alt, side, n: plan.n, got: plan.got, paidExchange: plan.paid, exchangeFee: plan.exchangeFee, route: plan.route,
     routePct: ROUTE_PCT, price: plan.price, frac: plan.frac, swaps: plan.swaps,
     desk: snap.info && snap.info.rates ? { buy: snap.info.rates.buy_xbt, sell: snap.info.rates.sell_xbt,
       mkt_buy: snap.info.rates.mkt_buy, mkt_sell: snap.info.rates.mkt_sell, min: snap.info.min_xbt, max: snap.info.max_xbt,
@@ -182,16 +238,20 @@ const nf = (v, lang) => Math.round(v).toLocaleString(lang === 'es' ? 'es-ES' : '
 const pctf = (v, lang) => (v >= 0 ? '+' : '') + v.toLocaleString(lang === 'es' ? 'es-ES' : 'en-US', { minimumFractionDigits: 1, maximumFractionDigits: 2 });
 // unit: the units of the coin the bridge was paid in
 function line(s, lang, unit) {
+  const v = VENUE[s.venue || 'pyblock'];
+  const altTxt = !s.alt ? '' : lang === 'es'
+    ? ` · en ${VENUE[s.alt.venue]}: ${s.alt.hedgeable ? `${pctf(s.alt.netPct, lang)} %` : 'no cabe'}`
+    : ` · on ${VENUE[s.alt.venue]}: ${s.alt.hedgeable ? `${pctf(s.alt.netPct, lang)} %` : "doesn't fit"}`;
   if (lang === 'es') {
-    if (!s.hedgeable) return `🧮 Sin liquidez suficiente en PyBLØCK para cubrirlo` +
-      (s.frac > 0 ? ` (solo el ${nf(s.frac * 100, lang)} %, ${s.n} cambios, margen neto ≈ ${pctf(s.netPct, lang)} %)` : '');
-    return `🧮 Cobertura simulada: ${s.n} ${s.n === 1 ? 'cambio' : 'cambios'} en PyBLØCK, margen neto ≈ ${pctf(s.netPct, lang)} % (${s.net >= 0 ? '+' : ''}${nf(s.net, lang)} ${unit})`;
+    if (!s.hedgeable) return `🧮 Sin liquidez suficiente en ${v} para cubrirlo` +
+      (s.frac > 0 ? ` (solo el ${nf(s.frac * 100, lang)} %, ${s.n} cambios, margen neto ≈ ${pctf(s.netPct, lang)} %)` : '') + altTxt;
+    return `🧮 Cobertura simulada: ${s.n} ${s.n === 1 ? 'cambio' : 'cambios'} en ${v}, margen neto ≈ ${pctf(s.netPct, lang)} % (${s.net >= 0 ? '+' : ''}${nf(s.net, lang)} ${unit})` + altTxt;
   }
-  if (!s.hedgeable) return `🧮 Not enough liquidity on PyBLØCK to hedge it` +
-    (s.frac > 0 ? ` (only ${nf(s.frac * 100, lang)} %, ${s.n} swaps, net ≈ ${pctf(s.netPct, lang)} %)` : '');
-  return `🧮 Simulated hedge: ${s.n} swap(s) on PyBLØCK, net margin ≈ ${pctf(s.netPct, lang)} % (${s.net >= 0 ? '+' : ''}${nf(s.net, lang)} ${unit})`;
+  if (!s.hedgeable) return `🧮 Not enough liquidity on ${v} to hedge it` +
+    (s.frac > 0 ? ` (only ${nf(s.frac * 100, lang)} %, ${s.n} swaps, net ≈ ${pctf(s.netPct, lang)} %)` : '') + altTxt;
+  return `🧮 Simulated hedge: ${s.n} swap(s) on ${v}, net margin ≈ ${pctf(s.netPct, lang)} % (${s.net >= 0 ? '+' : ''}${nf(s.net, lang)} ${unit})` + altTxt;
 }
-const failLine = lang => lang === 'es' ? '🧮 Cobertura simulada: no he podido leer PyBLØCK' : '🧮 Simulated hedge: could not read PyBLØCK';
+const failLine = lang => lang === 'es' ? '🧮 Cobertura simulada: no he podido leer PyBLØCK ni Paperclip' : '🧮 Simulated hedge: could not read PyBLØCK or Paperclip';
 
 // Phase 2: the decision buttons, valid BUTTON_TTL_S. callback_data must stay under 64 bytes.
 function buttons(s, lang) {
@@ -221,10 +281,10 @@ function summary(day, rows, lang, units) {
     parts.push(`${net >= 0 ? '+' : ''}${nf(net, lang)} ${units[d]} (${pctf(base ? net / base * 100 : 0, lang)} %)`);
   }
   if (lang === 'es') {
-    return `🧮 Cobertura simulada de hoy: ${today.length} ${today.length === 1 ? 'cambio' : 'cambios'}, ${ok} cubribles en PyBLØCK` +
+    return `🧮 Cobertura simulada de hoy: ${today.length} ${today.length === 1 ? 'cambio' : 'cambios'}, ${ok} cubribles` +
       (parts.length ? `; neto ${parts.join(' y ')}` : '') + '.';
   }
-  return `🧮 Today's simulated hedge: ${today.length} swap(s), ${ok} hedgeable on PyBLØCK` + (parts.length ? `; net ${parts.join(' and ')}` : '') + '.';
+  return `🧮 Today's simulated hedge: ${today.length} swap(s), ${ok} hedgeable` + (parts.length ? `; net ${parts.join(' and ')}` : '') + '.';
 }
 // Once a day from SUMMARY_HOUR; st.hedgeDay remembers the day told (set to today on the first run,
 // so a restart after the hour does not tell a day that had no simulation).
@@ -235,4 +295,4 @@ function summaryDue(st, now = Date.now()) {
   return day;
 }
 
-module.exports = { ON, LOG, BOOK_LOG, ROUTE_PCT, sources, planHedge, compare, snapshotBook, simulate, append, line, failLine, buttons, summary, summaryDue, readLog, dayOf };
+module.exports = { ON, LOG, BOOK_LOG, ROUTE_PCT, sources, planHedge, planPaperclip, compare, snapshotBook, simulate, append, line, failLine, buttons, summary, summaryDue, readLog, dayOf };

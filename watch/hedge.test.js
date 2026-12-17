@@ -113,9 +113,31 @@ test('daily summary: once a day after the hour, not on the first run', () => {
   const rows = [{ ts, dir: 'toSHA256', hedgeable: true, net: 1_000, received: 100_000 }, { ts, dir: 'toSHA256', hedgeable: false, net: 5, received: 9 },
     { ts: ts - 86400e3, dir: 'toSHA256', hedgeable: true, net: 9, received: 9 }];
   assert.strictEqual(summary('2026-11-30', rows, 'es', { toSHA256: 'sats BTC', toBLAKE2b: 'suits' }),
-    '🧮 Cobertura simulada de hoy: 2 cambios, 1 cubribles en PyBLØCK; neto +1.000 sats BTC (+1,0 %).');
+    '🧮 Cobertura simulada de hoy: 2 cambios, 1 cubribles; neto +1.000 sats BTC (+1,0 %).');
 });
 
 test('buttons stay off until phase 2 turns them on', () => {
   assert.strictEqual(buttons({ id: 'x', n: 2, hedgeable: true }, 'es'), null);
+});
+
+test('Paperclip: payments within its limits, priced with its spread', () => {
+  const { planPaperclip } = require('./hedge');
+  // after a toSHA256 swap: get 20 000 SHA-256 sats back paying XBT, at 0.004155 with 6 %
+  const p = planPaperclip({ side: 'sell_xbt', target: 20_000, info: { open: true, rate: 0.004155, spread: 0.06, min_sat: 1_000, max_sat: 100_000 }, routePct: 0.2 });
+  assert.strictEqual(p.n, 1);
+  assert.strictEqual(p.got, 20_000);
+  assert.strictEqual(p.paid, Math.ceil(20_000 / 0.004155 * 1.06));
+  assert.ok(p.full);
+  const c = compare({ dir: 'toSHA256', received: 5_272_049, paidOut: 20_000, bridgeFee: 0, plan: p });
+  assert.strictEqual(c.net, 5_272_049 - p.paid - p.route);
+  // bigger than its per-payment max: split; under its min: taken at the min
+  const q = planPaperclip({ side: 'buy_xbt', target: 250_000, info: { open: true, rate: 231, spread: 0.03, min_sat: 100_000, max_sat: 200_000 } });
+  assert.deepStrictEqual(q.swaps.map((w) => w.get), [200_000, 100_000]);
+  // closed: nothing planned
+  assert.strictEqual(planPaperclip({ side: 'buy_xbt', target: 1, info: { open: false, status: 'price_pause' } }).n, 0);
+});
+
+test('the line names the venue and the other one', () => {
+  const s = { hedgeable: true, n: 1, netPct: 2.7, net: 140_000, venue: 'paperclip', alt: { venue: 'pyblock', netPct: -1.5, hedgeable: true } };
+  assert.strictEqual(line(s, 'es', 'sats BTC'), '🧮 Cobertura simulada: 1 cambio en Paperclip, margen neto ≈ +2,7 % (+140.000 sats BTC) · en PyBLØCK: -1,5 %');
 });

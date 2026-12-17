@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""Cover (hedge) a bridge swap on PyBLØCK Exchange as a taker, in chunks, and tell Telegram.
+"""Cover (hedge) a bridge swap as a taker, in chunks, and tell Telegram. Two venues: PyBLØCK Exchange
+and Paperclip Bridge (a Kilobridge instance, /mnt/datos2/paperclip-bridge-api.md); each chunk goes to
+the one with the better price now, the other is tried if that one refuses.
 
 Usage: hedge_exec.py buy_xbt|sell_xbt TARGET_XBT_SATS BRIDGE_RATE [--max-chunks N] [--chunk N] [--dry]
 
@@ -13,7 +15,9 @@ is still profitable against BRIDGE_RATE, payment of the exchange's hold invoice 
 LND, then polling until done. Any error stops the run. One Telegram message per chunk and a final
 summary, through the hedge bot (~/.config/bridge-hedge/tokens.env).
 """
+import hashlib
 import json
+import math
 import os
 import subprocess
 import sys
@@ -24,6 +28,8 @@ import urllib.request
 
 API = os.environ.get('HEDGE_API', 'https://exchange.pyblock.xyz/api/exchange_swap.php')
 ORIGIN = 'https://exchange.pyblock.xyz'
+PC_API = os.environ.get('HEDGE_PC_API', 'https://lightning.paperclip-xbt.xyz/bridge/api')
+VENUE = {'pyblock': 'PyBLØCK', 'paperclip': 'Paperclip'}
 TOK = os.path.expanduser('~/.config/bridge-hedge/tokens.env')
 # lncli for each side, from the env file (kept out of the repo): HEDGE_XBT_LNCLI and HEDGE_SHA_LNCLI,
 # each a space-separated command, e.g. "docker exec <container> lncli --rpcserver=... --macaroonpath=..."
@@ -192,6 +198,172 @@ def chunk(direction, xbt, rate, dry):
     return rec
 
 
+# ---- Paperclip Bridge ----
+# sell_xbt = its toSHA256 (we name the SHA-256 sats to receive, pay a BLAKE2b hold); buy_xbt = its
+# toBLAKE2b (we name the XBT sats to receive, pay a SHA-256 hold). Both cost ceil(out / rate * (1 +
+# spread)); min_sat/max_sat are in units of the payout. The hold carries OUR invoice's payment hash,
+# so it can only be taken with the preimage it gets by paying us. There is no cancel: a quote left
+# unpaid holds its liquidity ~10 min, so the profit is checked on /check (reserves nothing) first.
+
+def pc(path, body=None):
+    req = urllib.request.Request(PC_API + path, data=json.dumps(body).encode() if body is not None else None,
+                                 headers={'content-type': 'application/json', 'user-agent': 'kilobridge-hedge/1'})
+    try:
+        return json.loads(urllib.request.urlopen(req, timeout=30).read())
+    except urllib.error.HTTPError as e:
+        try:
+            d = json.loads(e.read())
+        except Exception:
+            raise RuntimeError(f'paperclip {path}: HTTP {e.code}')
+        d.setdefault('error', f'HTTP {e.code}')
+        return d
+
+
+def pc_dir(direction):
+    return 'toSHA256' if direction == 'sell_xbt' else 'toBLAKE2b'
+
+
+def pc_price(direction):
+    """SHA-256 sats per XBT sat, all in (spread included), or None when closed."""
+    i = pc('/info?direction=' + pc_dir(direction))
+    if not i.get('open') or not (i.get('rate') or 0) > 0:
+        return None, i
+    r, sp = float(i['rate']), float(i.get('spread') or 0)
+    # sell_xbt: we get g SHA for g/r*(1+sp) XBT; buy_xbt: we get g XBT for g/r*(1+sp) SHA
+    return (r / (1 + sp) if direction == 'sell_xbt' else (1 + sp) / r), i
+
+
+def pow_solve(challenge, phash, bits):
+    prefix = f'{challenge}:{phash}:'.encode()
+    digits = '0123456789abcdefghijklmnopqrstuvwxyz'
+    for n in range(100_000_000):
+        x, nonce = n, ''
+        while True:
+            x, d = divmod(x, 36)
+            nonce = digits[d] + nonce
+            if not x:
+                break
+        h = hashlib.sha256(prefix + nonce.encode()).digest()
+        z = 0
+        for b in h:
+            if b == 0:
+                z += 8
+                continue
+            z += 8 - b.bit_length()
+            break
+        if z >= bits:
+            return nonce
+    raise RuntimeError('pow')
+
+
+def chunk_paperclip(direction, want_xbt, rate, dry):
+    price, info = pc_price(direction)
+    if price is None:
+        raise RuntimeError(f"paperclip: {info.get('status') or info.get('error') or 'closed'}")
+    r, sp = float(info['rate']), float(info.get('spread') or 0)
+    lo, hi = float(info.get('min_sat') or 1), float(info.get('max_sat') or 1e18)
+    if direction == 'buy_xbt':
+        g, recv, pay = want_xbt, XBT, SHA
+    else:
+        g, recv, pay = int(want_xbt * r / (1 + sp)), SHA, XBT
+    g = int(min(g, hi))
+    if g < lo:
+        raise RuntimeError('too_small')
+    added = lncli(recv, 'addinvoice', '--amt', str(g), '--expiry', '1800', '--memo', '')
+    inv, phash = added['payment_request'], added['r_hash']
+
+    def worth_cost(pay_sats):
+        if direction == 'buy_xbt':
+            return g * rate, pay_sats                # XBT we get, at the bridge's rate / SHA we pay
+        return g, pay_sats * rate                    # SHA we get / XBT we pay, at the bridge's rate
+    c = pc('/check', {'invoice': inv, 'direction': pc_dir(direction)})
+    if c.get('error'):
+        raise RuntimeError(f"paperclip check: {c['error']}")
+    est = int(c.get('estimate_sat') or math.ceil(g / r * (1 + sp)))
+    worth, cost = worth_cost(est)
+    if worth - cost <= 0:
+        raise RuntimeError(f'not profitable now (worth {worth:.0f} vs cost {cost:.0f})')
+    if dry:
+        return {'dry': True, 'venue': 'paperclip', 'quote': {'pay_sats': est, 'get_sats': g}}
+    pw = pc('/pow')
+    if pw.get('error'):
+        raise RuntimeError(f"paperclip pow: {pw['error']}")
+    nonce = pow_solve(pw['challenge'], phash, min(int(pw['bits']), 32))
+    q = pc('/quote', {'invoice': inv, 'direction': pc_dir(direction), 'pow': {'challenge': pw['challenge'], 'nonce': nonce}})
+    if q.get('error'):
+        raise RuntimeError(f"paperclip quote: {q['error']}")
+    dec = lncli(pay, 'decodepayreq', q['hold_invoice'])
+    if int(dec['num_satoshis']) != int(q['pay_sat']) or dec.get('payment_hash') != phash:
+        raise RuntimeError('paperclip: hold invoice does not match (amount or hash); not paid')
+    worth, cost = worth_cost(int(q['pay_sat']))
+    if worth - cost <= 0:
+        raise RuntimeError(f'not profitable now (worth {worth:.0f} vs cost {cost:.0f}); quote left to expire')
+    fee_limit = max(10, int(int(q['pay_sat']) * 0.005))
+    with open(PENDING, 'a') as f:
+        f.write(json.dumps({'ts': int(time.time()), 'venue': 'paperclip', 'dir': direction, 'hash': phash, 'token': q.get('token'),
+                            'pay': q['pay_sat'], 'get': g}) + '\n')
+    route = 0
+    try:
+        p = lncli(pay, 'payinvoice', '--force', '--fee_limit', str(fee_limit), '--timeout', '120s', '--json',
+                  q['hold_invoice'], timeout=200)
+        if p.get('status') not in ('SUCCEEDED', 'IN_FLIGHT'):
+            raise RuntimeError(f"el pago no salió ({p.get('failure_reason')})")
+        route = int(p.get('fee_sat') or 0)
+    except subprocess.TimeoutExpired:
+        pass
+    state = None
+    for _ in range(200):
+        st = pc(f"/swap/{phash}?t={urllib.parse.quote(str(q.get('token') or ''))}")
+        state = st.get('state')
+        if state in ('settled', 'expired', 'failed', 'aborted', 'lost'):
+            break
+        time.sleep(3)
+    got = lncli(recv, 'lookupinvoice', phash).get('state') == 'SETTLED'
+    if state != 'settled' or not got:
+        raise Slow(f"Paperclip sigue en '{state}' (cobrado: {'sí' if got else 'no'}) tras 10 min: lo pagado está retenido y vuelve solo si no lo completan")
+    worth, cost = worth_cost(int(q['pay_sat']))
+    profit_sha = worth - cost - (route * (1 if direction == 'buy_xbt' else rate))
+    rec = {'ts': int(time.time()), 'venue': 'paperclip', 'dir': direction, 'id': phash[:16],
+           'xbt': g if direction == 'buy_xbt' else int(q['pay_sat']), 'pay': int(q['pay_sat']), 'get': g,
+           'price': (g / int(q['pay_sat'])) if direction == 'sell_xbt' else (int(q['pay_sat']) / g), 'route': route,
+           'bridge_rate': rate, 'profit_sha': round(profit_sha, 1), 'profit_btc': round(profit_sha / rate)}
+    os.makedirs(os.path.dirname(LOG), exist_ok=True)
+    with open(LOG, 'a') as f:
+        f.write(json.dumps(rec) + '\n')
+    return rec
+
+
+def chunk_pyblock(direction, want_xbt, rate, dry, size):
+    info = api('info')
+    left = min(info['avail_xbt'][direction], info['max_now_xbt'][direction])
+    want = min(size, want_xbt, left, info['max_xbt'])
+    if want < info['min_xbt']:
+        raise RuntimeError('day_cap' if left < info['min_xbt'] else 'too_small')
+    r = chunk(direction, want, rate, dry)
+    r['venue'] = 'pyblock'
+    return r
+
+
+def venue_order(direction):
+    """Venues by price now, best first (SHA-256 sats per XBT sat: higher is better when selling XBT)."""
+    out = []
+    try:
+        i = api('info')
+        p = (i.get('rates') or {}).get(direction)
+        if p:
+            out.append(('pyblock', float(p)))
+    except Exception:
+        pass
+    try:
+        p, _ = pc_price(direction)
+        if p:
+            out.append(('paperclip', p))
+    except Exception:
+        pass
+    out.sort(key=lambda v: -v[1] if direction == 'sell_xbt' else v[1])
+    return [v for v, _ in out] or ['pyblock']
+
+
 def main():
     a = sys.argv[1:]
     direction, target, rate = a[0], int(a[1]), float(a[2])
@@ -201,22 +373,25 @@ def main():
     done_xbt, total_pay, total_get, total_profit, n = 0, 0, 0, 0.0, 0
     stop = ''
     while done_xbt < target and n < max_chunks:
-        info = api('info')
-        left = min(info['avail_xbt'][direction], info['max_now_xbt'][direction])
-        want = min(size, target - done_xbt, left, info['max_xbt'])
-        if want < info['min_xbt']:
-            stop = 'tope diario del exchange alcanzado' if left < info['min_xbt'] else 'lo que queda es menor que su mínimo por cambio'
-            break
+        r, errs = None, []
         try:
-            r = chunk(direction, want, rate, dry)
+            for v in venue_order(direction):
+                try:
+                    r = (chunk_pyblock(direction, target - done_xbt, rate, dry, size) if v == 'pyblock'
+                         else chunk_paperclip(direction, min(size, target - done_xbt), rate, dry))
+                    break
+                except Slow:
+                    raise
+                except Exception as ex:
+                    errs.append(f'{VENUE[v]}: {str(ex)[:120]}')
         except Slow as ex:
             stop = str(ex)
             break
-        except Exception as ex:
-            stop = str(ex)[:200]
+        if r is None:
+            stop = ' · '.join(errs)[:300]
             break
         if dry:
-            print('dry ok', r['quote']['pay_sats'], r['quote']['get_sats'])
+            print('dry ok', r.get('venue'), r['quote']['pay_sats'], r['quote']['get_sats'])
             break
         n += 1
         done_xbt += r['xbt']
@@ -224,11 +399,11 @@ def main():
         total_get += r['get']
         total_profit += r['profit_btc']
         if direction == 'buy_xbt':
-            tg(f"✅ Cobertura {n}: compraste {fmt(r['get'])} sats BTC por {fmt(r['pay'])} suits\n"
+            tg(f"✅ Cobertura {n} en {VENUE[r['venue']]}: compraste {fmt(r['get'])} sats BTC por {fmt(r['pay'])} suits\n"
                f"Precio {r['price']:.6f} · ruta {r['route']} suits\n"
                f"💰 Beneficio ≈ +{fmt(r['profit_btc'])} sats BTC\n{liquidity_line()}")
         else:
-            tg(f"✅ Cobertura {n}: vendiste {fmt(r['pay'])} sats BTC por {fmt(r['get'])} suits\n"
+            tg(f"✅ Cobertura {n} en {VENUE[r['venue']]}: vendiste {fmt(r['pay'])} sats BTC por {fmt(r['get'])} suits\n"
                f"Precio {r['price']:.6f} · ruta {r['route']} sats\n"
                f"💰 Beneficio ≈ +{fmt(r['profit_btc'])} sats BTC\n{liquidity_line()}")
         time.sleep(4)
