@@ -42,6 +42,7 @@ MIN_XBT = int(C.get('HEDGE_MIN_XBT', '100000'))
 AUTO = C.get('HEDGE_AUTO') == '1'                     # phase 3: cover on its own when it pays in sats BTC
 RETRY_S = int(C.get('HEDGE_RETRY_S', '900'))           # an incomplete automatic cover is retried this often…
 RETRY_FOR_S = int(C.get('HEDGE_RETRY_FOR_S', '21600'))  # …for this long after the swap
+ONE_SHOT = RETRY_FOR_S <= 0   # 17 Dec 2026 (Kilombino): try once, at the moment, and leave it
 REASONS = {
     'noprice': 'el exchange no tiene precio ahora mismo (suele ser por volatilidad)',
     'day_cap': 'el exchange ya ha llegado a su tope de 24 h en ese sentido',
@@ -131,6 +132,11 @@ def offer(st, s):
             blocked = hedge_exec.own_offer_in_the_way(d)
         except Exception:
             pass
+        if blocked and ONE_SHOT:
+            tg('sendMessage', chat_id=CHAT, text=f"{head}\n⏭️ La mejor oferta del exchange en ese lado es la tuya de maker, y no cubrimos contra ti mismo: no se cubre.")
+            st['swaps'][s['id']] = {'sim': s, 'msg': None, 'status': 'gave_up', 'at': int(time.time()), 'left': target}
+            save(st)
+            return
         if blocked:
             tg('sendMessage', chat_id=CHAT, text=f"{head}\n⏸️ La mejor oferta del exchange en ese lado es la tuya de maker, y no cubrimos contra ti mismo. "
                f"Lo reintento en silencio cada {RETRY_S // 60} min durante {RETRY_FOR_S // 3600} h; si quieres que se cubra ya, quita o cambia tu oferta.")
@@ -142,6 +148,9 @@ def offer(st, s):
             r = tg('sendMessage', chat_id=CHAT, text=f"{head}\n{sim}\n🤖 Cubriendo automáticamente; antes de pagar cada cambio se vuelve a comprobar que da beneficio en sats BTC.")
             st['swaps'][s['id']] = {'sim': s, 'msg': (r.get('result') or {}).get('message_id'), 'status': 'auto',
                                     'at': int(time.time()), 'left': target, 'next': 0}
+        elif ONE_SHOT:
+            tg('sendMessage', chat_id=CHAT, text=f"{head}\n{sim}\n⏭️ Ahora no da beneficio en sats BTC: no se cubre.")
+            st['swaps'][s['id']] = {'sim': s, 'msg': None, 'status': 'gave_up', 'at': int(time.time()), 'left': target}
         else:
             tg('sendMessage', chat_id=CHAT, text=f"{head}\n{sim}\n⏭️ Ahora no da beneficio en sats BTC: no se cubre (lo reintento un rato por si cambia el precio).")
             st['swaps'][s['id']] = {'sim': s, 'msg': None, 'status': 'auto', 'at': int(time.time()), 'left': target,
@@ -219,13 +228,14 @@ def auto_tick(st):
     for sid, rec in list(st['swaps'].items()):
         if rec.get('status') != 'auto' or rec.get('next', 0) > now:
             continue
-        if now - rec['at'] > RETRY_FOR_S or rec['left'] < MIN_XBT:
+        # one-shot: a cover never tried yet (next == 0) still gets its one try
+        if ((now - rec['at'] > RETRY_FOR_S) and not (ONE_SHOT and not rec.get('runs'))) or rec['left'] < MIN_XBT:
             rec['status'] = 'covered' if rec.get('done_xbt') else 'gave_up'
             save(st)
             # 3 Dec 2026: close every automatic cover with a message (it used to end in silence)
             if rec['status'] == 'gave_up':
                 tg('sendMessage', chat_id=CHAT, text=(
-                    f"⏹️ Cobertura del swap {sid[:8]} abandonada: en {RETRY_FOR_S // 3600} h nunca dio beneficio en sats BTC, "
+                    f"⏹️ Cobertura del swap {sid[:8]} abandonada: {'ya no se reintenta (ahora se intenta una sola vez)' if ONE_SHOT else f'en {RETRY_FOR_S // 3600} h nunca dio beneficio en sats BTC'}, "
                     f"así que no se ha cambiado nada ({fmt(rec['left'])} sats BTC sin cubrir)."))
             elif rec['left'] >= MIN_XBT:
                 tg('sendMessage', chat_id=CHAT, text=(
@@ -255,6 +265,22 @@ def auto_tick(st):
                     f"⚠️ Cobertura del swap {sid[:8]} detenida: {res.get('stop')}. No la reintento sola para no pagar dos veces; "
                     f"mira hedge-pending.jsonl y el estado del pago antes de seguir."))
                 print(time.strftime('%F %T'), 'stuck', sid, d, res, flush=True)
+                return
+            if ONE_SHOT:
+                # one try at the moment: whatever it did, the cover ends here with one message
+                rec['left'] = max(0, rec['left'] - got)
+                rec['done_xbt'] = rec.get('done_xbt', 0) + got
+                rec['profit_btc'] = rec.get('profit_btc', 0) + float(res.get('profit_btc') or 0)
+                rec.setdefault('runs', []).append({'t': int(time.time()), 'res': res})
+                rec['status'] = 'covered' if rec['done_xbt'] else 'gave_up'
+                save(st)
+                why = str(res.get('stop') or '').replace('not profitable now', 'ahora no da beneficio').replace('worth', 'vale').replace('vs cost', 'y cuesta')
+                if not rec['done_xbt']:
+                    tg('sendMessage', chat_id=CHAT, text=f"⏹️ Cobertura del swap {sid[:8]} no hecha: {why} (sats BTC). No se ha cambiado nada.")
+                elif rec['left'] >= MIN_XBT:
+                    tg('sendMessage', chat_id=CHAT, text=(
+                        f"⏹️ Cobertura del swap {sid[:8]} hecha a medias: {fmt(rec['done_xbt'])} sats BTC cubiertos, {fmt(rec['left'])} sin cubrir ({why})."))
+                print(time.strftime('%F %T'), 'auto once', sid, d, res, flush=True)
                 return
             if not got and not rec.get('told_wait'):
                 rec['told_wait'] = True
