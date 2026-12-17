@@ -30,6 +30,8 @@ API = os.environ.get('HEDGE_API', 'https://exchange.pyblock.xyz/api/exchange_swa
 ORIGIN = 'https://exchange.pyblock.xyz'
 PC_API = os.environ.get('HEDGE_PC_API', 'https://lightning.paperclip-xbt.xyz/bridge/api')
 VENUE = {'pyblock': 'PyBLØCK', 'paperclip': 'Paperclip'}
+PC_MAX_CLTV = int(os.environ.get('HEDGE_PC_MAX_CLTV', '720'))
+PC_CLTV_LIMIT = os.environ.get('HEDGE_PC_CLTV_LIMIT', '1440')   # whole route, passed to payinvoice
 TOK = os.path.expanduser('~/.config/bridge-hedge/tokens.env')
 # lncli for each side, from the env file (kept out of the repo): HEDGE_XBT_LNCLI and HEDGE_SHA_LNCLI,
 # each a space-separated command, e.g. "docker exec <container> lncli --rpcserver=... --macaroonpath=..."
@@ -50,6 +52,19 @@ PENDING = os.path.expanduser('~/.local/state/bridge-watch/hedge-pending.jsonl')
 
 class Slow(RuntimeError):
     pass
+
+
+# Set right before a payment goes out. From then on any error in that chunk stops the whole run
+# (main() treats it as Slow): the HTLC may still be in flight and settle later, so trying the
+# same amount on the other venue could pay twice (review, 17 Dec 2026).
+PAID = {'attempted': False}
+
+
+def ours_settled(recv, rhash):
+    try:
+        return lncli(recv, 'lookupinvoice', rhash).get('state') == 'SETTLED'
+    except Exception:
+        return False
 
 
 def env():
@@ -136,14 +151,16 @@ def chunk(direction, xbt, rate, dry):
         raise RuntimeError('own_offer')
     if direction == 'buy_xbt':       # receive XBT, pay SHA
         recv, pay = XBT, SHA
-        inv = lncli(recv, 'addinvoice', '--amt', str(xbt), '--expiry', '1800', '--memo', '')['payment_request']
+        added = lncli(recv, 'addinvoice', '--amt', str(xbt), '--expiry', '1800', '--memo', '')
+        inv, rhash = added['payment_request'], added['r_hash']
     else:                            # receive SHA, pay XBT: the amount we receive is xbt*price
         info = api('info')
         # we name the SHA-256 amount to receive; the XBT we pay is that over the price PLUS the
         # exchange's network fee (~1 %), so leave room or a full-size chunk comes back too_large
         sha = int(xbt * info['rates']['sell_xbt'] * 0.97)
         recv, pay = SHA, XBT
-        inv = lncli(recv, 'addinvoice', '--amt', str(sha), '--expiry', '1800', '--memo', '')['payment_request']
+        added = lncli(recv, 'addinvoice', '--amt', str(sha), '--expiry', '1800', '--memo', '')
+        inv, rhash = added['payment_request'], added['r_hash']
     q = api('quote', {'dir': direction, 'invoice': inv, 'beta': '', 'mk': ''})
     if not q.get('ok'):
         raise RuntimeError(f"quote refused: {q.get('error')}")
@@ -159,6 +176,9 @@ def chunk(direction, xbt, rate, dry):
     if int(dec['num_satoshis']) != int(s['pay_sats']):
         api('cancel', {'id': s['id'], 't': owner})
         raise RuntimeError(f"hold invoice amount {dec['num_satoshis']} != quoted {s['pay_sats']}")
+    if dec.get('payment_hash') != rhash:
+        api('cancel', {'id': s['id'], 't': owner})
+        raise RuntimeError('hold invoice hash is not ours; not paid')
     if worth - cost <= 0:
         api('cancel', {'id': s['id'], 't': owner})
         raise RuntimeError(f'not profitable now (worth {worth:.0f} vs cost {cost:.0f})')
@@ -170,6 +190,7 @@ def chunk(direction, xbt, rate, dry):
         f.write(json.dumps({'ts': int(time.time()), 'dir': direction, 'id': s['id'], 'owner': owner,
                             'pay': s['pay_sats'], 'get': s['get_sats']}) + '\n')
     route = 0
+    PAID['attempted'] = True
     try:
         p = lncli(pay, 'payinvoice', '--force', '--fee_limit', str(fee_limit), '--timeout', '120s', '--json',
                   s['pay_invoice'], timeout=200)
@@ -185,7 +206,8 @@ def chunk(direction, xbt, rate, dry):
         if state in ('done', 'failed', 'expired', 'late', 'stuck'):
             break
         time.sleep(3)
-    if state != 'done':
+    # our own invoice is the truth: paid means the venue has done its part, whatever its API says
+    if state != 'done' and not ours_settled(recv, rhash):
         raise Slow(f"el cambio sigue en '{state}' tras 10 min: lo pagado está retenido y vuelve solo si no lo completan")
     profit_sha = worth - cost - (route * (1 if direction == 'buy_xbt' else rate))
     profit_btc = profit_sha / rate    # in sats BTC (BLAKE2b), what Kilombino counts in
@@ -288,7 +310,9 @@ def chunk_paperclip(direction, want_xbt, rate, dry):
     pw = pc('/pow')
     if pw.get('error'):
         raise RuntimeError(f"paperclip pow: {pw['error']}")
-    nonce = pow_solve(pw['challenge'], phash, min(int(pw['bits']), 32))
+    if int(pw['bits']) > 24:
+        raise RuntimeError(f"paperclip pow: {pw['bits']} bits asked, more than we spend")
+    nonce = pow_solve(pw['challenge'], phash, int(pw['bits']))
     q = pc('/quote', {'invoice': inv, 'direction': pc_dir(direction), 'pow': {'challenge': pw['challenge'], 'nonce': nonce}})
     if q.get('error'):
         raise RuntimeError(f"paperclip quote: {q['error']}")
@@ -300,17 +324,23 @@ def chunk_paperclip(direction, want_xbt, rate, dry):
         raise RuntimeError(f"paperclip: hold amount {msat} msat vs quoted {q['pay_sat']} sats; not paid")
     if dec.get('payment_hash') != phash:
         raise RuntimeError('paperclip: hold invoice hash is not ours; not paid')
-    worth, cost = worth_cost(int(q['pay_sat']))
+    # how long a stuck payment could stay locked: refuse holds asking for more than PC_MAX_CLTV blocks
+    if int(dec.get('cltv_expiry') or 0) > PC_MAX_CLTV:
+        raise RuntimeError(f"paperclip: hold asks cltv {dec.get('cltv_expiry')} > {PC_MAX_CLTV}; not paid")
+    if int(q['pay_sat']) > est + 1:
+        raise RuntimeError(f"paperclip: quote {q['pay_sat']} over its own estimate {est}; not paid")
+    fee_limit = max(10, int(int(q['pay_sat']) * 0.005))
+    worth, cost = worth_cost(int(q['pay_sat']) + fee_limit)   # with the most routing could cost
     if worth - cost <= 0:
         raise RuntimeError(f'not profitable now (worth {worth:.0f} vs cost {cost:.0f}); quote left to expire')
-    fee_limit = max(10, int(int(q['pay_sat']) * 0.005))
     with open(PENDING, 'a') as f:
         f.write(json.dumps({'ts': int(time.time()), 'venue': 'paperclip', 'dir': direction, 'hash': phash, 'token': q.get('token'),
-                            'pay': q['pay_sat'], 'get': g}) + '\n')
+                            'pay': q['pay_sat'], 'get': g, 'cltv': dec.get('cltv_expiry')}) + '\n')
     route = 0
+    PAID['attempted'] = True
     try:
-        p = lncli(pay, 'payinvoice', '--force', '--fee_limit', str(fee_limit), '--timeout', '120s', '--json',
-                  q['hold_invoice'], timeout=200)
+        p = lncli(pay, 'payinvoice', '--force', '--fee_limit', str(fee_limit), '--cltv_limit', PC_CLTV_LIMIT,
+                  '--timeout', '120s', '--json', q['hold_invoice'], timeout=200)
         if p.get('status') not in ('SUCCEEDED', 'IN_FLIGHT'):
             raise RuntimeError(f"el pago no salió ({p.get('failure_reason')})")
         route = int(p.get('fee_sat') or 0)
@@ -323,8 +353,8 @@ def chunk_paperclip(direction, want_xbt, rate, dry):
         if state in ('settled', 'expired', 'failed', 'aborted', 'lost'):
             break
         time.sleep(3)
-    got = lncli(recv, 'lookupinvoice', phash).get('state') == 'SETTLED'
-    if state != 'settled' or not got:
+    got = ours_settled(recv, phash)
+    if not got:   # our own invoice is the truth, not its API's state
         raise Slow(f"Paperclip sigue en '{state}' (cobrado: {'sí' if got else 'no'}) tras 10 min: lo pagado está retenido y vuelve solo si no lo completan")
     worth, cost = worth_cost(int(q['pay_sat']))
     profit_sha = worth - cost - (route * (1 if direction == 'buy_xbt' else rate))
@@ -376,9 +406,10 @@ def main():
     size = int(a[a.index('--chunk') + 1]) if '--chunk' in a else 2_000_000
     dry = '--dry' in a
     done_xbt, total_pay, total_get, total_profit, n = 0, 0, 0, 0.0, 0
-    stop = ''
+    stop, slow = '', False
     while done_xbt < target and n < max_chunks:
         r, errs = None, []
+        PAID['attempted'] = False
         try:
             for v in venue_order(direction):
                 try:
@@ -388,9 +419,12 @@ def main():
                 except Slow:
                     raise
                 except Exception as ex:
+                    if PAID['attempted']:
+                        raise Slow(f'{VENUE[v]}: error después de pagar ({str(ex)[:120]}): lo pagado puede estar en vuelo; revisar a mano')
                     errs.append(f'{VENUE[v]}: {str(ex)[:120]}')
         except Slow as ex:
             stop = str(ex)
+            slow = True
             break
         if r is None:
             stop = ' · '.join(errs)[:300]
@@ -425,7 +459,7 @@ def main():
         if lq:
             msg += f"\n{lq}"
         tg(msg)
-    print(json.dumps({'chunks': n, 'xbt': done_xbt, 'pay': total_pay, 'get': total_get, 'profit_btc': total_profit, 'stop': stop}))
+    print(json.dumps({'chunks': n, 'xbt': done_xbt, 'pay': total_pay, 'get': total_get, 'profit_btc': total_profit, 'stop': stop, 'slow': slow}))
 
 
 if __name__ == '__main__':

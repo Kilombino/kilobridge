@@ -190,6 +190,11 @@ def run_cover(st, sid, frac, cb_msg):
     except Exception as e:
         res = {'stop': str(e)}
     rec['result'] = res
+    if res.get('slow'):
+        rec['status'] = 'stuck'
+        save(st)
+        tg('sendMessage', chat_id=CHAT, text=f"⚠️ Cobertura detenida: {res.get('stop')}. No ofrezco reintentarla para no pagar dos veces; revisa el pago a mano.")
+        return
     if not res.get('chunks'):
         # nothing was done: offer the buttons again so it can be retried
         rec['status'] = 'offered'
@@ -238,6 +243,19 @@ def auto_tick(st):
             except Exception as e:
                 res = {'stop': str(e)}
             got = int(res.get('xbt') or 0)
+            if res.get('slow'):
+                # something may still be in flight: never retry on its own (could pay twice)
+                rec['left'] = max(0, rec['left'] - got)
+                rec['done_xbt'] = rec.get('done_xbt', 0) + got
+                rec['profit_btc'] = rec.get('profit_btc', 0) + float(res.get('profit_btc') or 0)
+                rec.setdefault('runs', []).append({'t': int(time.time()), 'res': res})
+                rec['status'] = 'stuck'
+                save(st)
+                tg('sendMessage', chat_id=CHAT, text=(
+                    f"⚠️ Cobertura del swap {sid[:8]} detenida: {res.get('stop')}. No la reintento sola para no pagar dos veces; "
+                    f"mira hedge-pending.jsonl y el estado del pago antes de seguir."))
+                print(time.strftime('%F %T'), 'stuck', sid, d, res, flush=True)
+                return
             if not got and not rec.get('told_wait'):
                 rec['told_wait'] = True
                 why = str(res.get('stop') or '').replace('not profitable now', 'ahora no da beneficio').replace('worth', 'vale').replace('vs cost', 'y cuesta')
