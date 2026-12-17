@@ -378,7 +378,7 @@ def main():
             for v in venue_order(direction):
                 try:
                     r = (chunk_pyblock(direction, target - done_xbt, rate, dry, size) if v == 'pyblock'
-                         else chunk_paperclip(direction, min(size, target - done_xbt), rate, dry))
+                         else chunk_paperclip(direction, target - done_xbt, rate, dry))  # one payment up to its max: it allows few quotes per IP
                     break
                 except Slow:
                     raise
