@@ -108,6 +108,8 @@ class Pool:
                         if res.get('chunks') or str(res.get('stop') or '').split(':')[0] not in PRE_PAY_REFUSALS:
                             break
                 k.setdefault('runs', []).append({'t': int(time.time()), 'res': res})
+                if res.get('stop') == 'busy' and not res.get('chunks'):
+                    k['auto_at'] = 0      # only the arbitrage holding the lock for a moment: try again next tick
                 k['status'] = 'auto'
                 _save(self.st)
                 print(time.strftime('%F %T'), 'pool auto', best['venue'], res, flush=True)
