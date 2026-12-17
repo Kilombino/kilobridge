@@ -49,6 +49,11 @@ def _save(st):
         os.replace(tmp, STATE)
 
 
+# pool-hedge.js exec stops that happen before anything is paid
+PRE_PAY_REFUSALS = {'daily_cap', 'day_cap', 'closed', 'unavailable', 'too_small', 'noprice', 'price_pause', 'liquidity',
+                    'limit', 'rate', 'own_offer', 'not_profitable', 'busy_you', 'too_large', 'no_liquidity', 'wait'}
+
+
 class Pool:
     def __init__(self, conf, tg, chat, running):
         self.js = os.path.expanduser(conf.get('POOL_HEDGE_JS', '~/Projects/kiloexchange/hedge/pool-hedge.js'))
@@ -91,6 +96,17 @@ class Pool:
                 k['auto_at'] = int(time.time())
                 _save(self.st)
                 res = self._run('exec', '--venue', best['venue'], '--auto', timeout=3600)
+                # the best venue refused BEFORE paying (its daily cap, closed...): the next one, if it
+                # also pays (exec re-checks profit and verification); never after a payment went out
+                if not res.get('chunks') and str(res.get('stop') or '').split(':')[0] in PRE_PAY_REFUSALS:
+                    others = sorted((v for v in p.get('venues') or [] if v.get('ok') and v.get('venue') != best['venue']),
+                                    key=lambda v: -(v.get('profit_btc') or 0))
+                    for v in others:
+                        print(time.strftime('%F %T'), 'pool auto', best['venue'], res, '-> trying', v['venue'], flush=True)
+                        res = self._run('exec', '--venue', v['venue'], '--auto', timeout=3600)
+                        best = v
+                        if res.get('chunks') or str(res.get('stop') or '').split(':')[0] not in PRE_PAY_REFUSALS:
+                            break
                 k.setdefault('runs', []).append({'t': int(time.time()), 'res': res})
                 k['status'] = 'auto'
                 _save(self.st)
