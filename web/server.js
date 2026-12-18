@@ -128,6 +128,63 @@ function bridge(method, p, body, code = CODE) {
   });
 }
 
+// --- a route to the payee, before quoting (toBLAKE2b) -----------------------
+// 18 Dec 2026: a toBLAKE2b swap whose payee cannot receive the amount (its channels are smaller)
+// was paid by the user and then refunded. With ROUTE_MACAROON_FILE (a macaroon for only
+// /lnrpc.Lightning/QueryRoutes and GetChanInfo on the bridge's node, same REST address and pinned certificate),
+// the graph is asked first: only lnd's own "unable to find a path" refuses; any other error or
+// a slow answer lets the quote go on as before. Graph only (no mission control, no probe), so
+// it takes milliseconds. A route hint over a private channel counts as a way in.
+const ROUTE_MAC = (() => {
+  try { return process.env.ROUTE_MACAROON_FILE ? fs.readFileSync(process.env.ROUTE_MACAROON_FILE, 'utf8').trim() : ''; } catch { return ''; }
+})();
+// GET on the bridge's REST with the route macaroon: [status, body], or null on no answer.
+function graphGet(q) {
+  return new Promise((resolve) => {
+    const req = https.request({ host: url.hostname, port: url.port, path: q, method: 'GET', agent, timeout: 5_000,
+      headers: { 'Grpc-Metadata-macaroon': ROUTE_MAC } }, (res) => {
+      let buf = '';
+      res.on('data', (c) => { buf += c; if (buf.length > 1 << 20) req.destroy(); });
+      res.on('end', () => { let j = {}; try { j = JSON.parse(buf); } catch {} resolve([res.statusCode, j]); });
+    });
+    req.on('timeout', () => req.destroy(new Error('timeout')));
+    req.on('error', () => resolve(null));
+    req.end();
+  });
+}
+// 'ok' a path, 'none' lnd's own "unable to find a path", 'unknown' anything else
+async function queryRoute(pub, sat, cltv) {
+  const r = await graphGet(`/v1/graph/routes/${pub}/${sat}?use_mission_control=false&final_cltv_delta=${cltv}`);
+  if (!r) return 'unknown';
+  if (r[0] < 400 && Array.isArray(r[1].routes) && r[1].routes.length) return 'ok';
+  return /unable to find a path/i.test(String(r[1].message || '')) ? 'none' : 'unknown';
+}
+// true when the channel is in our graph (public), false when lnd does not know it, null otherwise
+async function chanPublic(id) {
+  const r = await graphGet(`/v1/graph/edge/${id}`);
+  if (!r) return null;
+  if (r[0] < 400 && r[1].channel_id) return true;
+  return /edge not found|not found/i.test(String(r[1].message || '')) ? false : null;
+}
+async function routeFor(inv, dir) {
+  if (dir !== 'toBLAKE2b' || !ROUTE_MAC || !inv.payee || inv.payee === NODE) return true;
+  const sat = Math.ceil(Number(inv.msat) / 1000);
+  const cltv = Math.min(Math.max(Number(inv.minCltv) || 18, 18), 2016);
+  const direct = await queryRoute(inv.payee, sat, cltv);
+  if (direct !== 'none') return true;               // a path, or no clear answer: do not refuse
+  // No path in the graph. A route hint over a PRIVATE channel (not in our graph) may still reach
+  // the payee: then a path to that hint's node is enough. Hints over public channels add nothing
+  // the graph did not already try.
+  for (const h of inv.hintNodes || []) {
+    if (!/^0[23][0-9a-f]{64}$/.test(h.node) || !/^[0-9]{1,20}$/.test(h.chan)) return true;
+    const pub = await chanPublic(h.chan);
+    if (pub === true) continue;
+    if (pub === null || h.node === NODE) return true;
+    if ((await queryRoute(h.node, sat, cltv)) !== 'none') return true;
+  }
+  return false;
+}
+
 const refusal = e => {
   const m = /^([a-z_]+): /.exec(e.message || '');
   return m ? m[1] : 'unavailable';
@@ -346,6 +403,7 @@ async function apiCheck(body, who) {
   if (out > Number(d.max_msat)) return [400, { error: 'too_large', max_sat: Math.floor(Number(d.max_msat) / 1000), dir }];
   const cap = capCheck(out, dir);
   if (cap) return [400, { error: cap, dir }];
+  if (!(await routeFor(inv, dir))) return [400, { error: 'no_route', dir, sat: out / 1000 }];
   return [200, {
     dir, sat: out / 1000,
     estimate_sat: estimate(out, d),
@@ -368,6 +426,7 @@ async function apiQuote(body, who) {
     : pow === 'ok' ? allow('quote:tor', 30, 600_000) : allow('quote:tor-nowork', 10, 600_000);
   if (!ok) return [429, { error: 'limit' }];
   const out = Number(inv.msat);
+  if (!(await routeFor(inv, dir))) return [400, { error: 'no_route', dir, sat: out / 1000 }];
   // Reserve before asking the bridge, so quotes arriving together all count against the caps.
   const cap = capCheck(out, dir);
   if (cap) return [400, { error: cap, dir }];

@@ -132,6 +132,7 @@ function decode(invoice) {
   let timestamp = 0;
   for (const w of words.slice(0, 7)) timestamp = timestamp * 32 + w;
   let expiry = 3600, hash = null, features = [], minCltv = 18, nodeField = null, descriptionHash = null;
+  const hintNodes = []; // the first node of each route hint (r field): who the payee is reached through
   for (let i = 7; i + 3 <= words.length;) {
     const tag = words[i], len = words[i + 1] * 32 + words[i + 2];
     const field = words.slice(i + 3, i + 3 + len);
@@ -141,6 +142,14 @@ function decode(invoice) {
     else if (tag === 19 && len === 53) nodeField = toBytes(field).subarray(0, 33).toString('hex');
     else if (tag === 6) expiry = field.reduce((a, w) => a * 32 + w, 0);
     else if (tag === 24) minCltv = field.reduce((a, w) => a * 32 + w, 0);
+    else if (tag === 3) {
+      // r: hops of 51 bytes (pubkey 33, short channel id 8, fees 8, cltv delta 2); the first hop's
+      // node and channel (a decimal string)
+      const b = toBytes(field);
+      if (b.length >= 51 && hintNodes.length < 8) {
+        hintNodes.push({ node: b.subarray(0, 33).toString('hex'), chan: b.readBigUInt64BE(33).toString() });
+      }
+    }
     else if (tag === 5) {
       // Feature bits, most significant first: bit 0 is the last word's lowest bit.
       for (let w = 0; w < field.length; w++) {
@@ -158,7 +167,7 @@ function decode(invoice) {
   const signer = recover(digest, sigBytes.subarray(0, 64), sigBytes[64]);
   const payee = signer && (!nodeField || nodeField === signer) ? signer : null;
   return {
-    network: m[1], msat, timestamp, expiry, expiresAt: timestamp + expiry, hash, features, minCltv, payee, descriptionHash,
+    network: m[1], msat, timestamp, expiry, expiresAt: timestamp + expiry, hash, features, minCltv, payee, descriptionHash, hintNodes,
     blake2b: features.includes(512) || features.includes(513),
   };
 }
