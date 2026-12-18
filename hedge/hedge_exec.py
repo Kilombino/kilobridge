@@ -30,8 +30,11 @@ API = os.environ.get('HEDGE_API', 'https://exchange.pyblock.xyz/api/exchange_swa
 ORIGIN = 'https://exchange.pyblock.xyz'
 PC_API = os.environ.get('HEDGE_PC_API', 'https://lightning.paperclip-xbt.xyz/bridge/api')
 VENUE = {'pyblock': 'PyBLØCK', 'paperclip': 'Paperclip'}
-PC_MAX_CLTV = int(os.environ.get('HEDGE_PC_MAX_CLTV', '720'))
-PC_CLTV_LIMIT = os.environ.get('HEDGE_PC_CLTV_LIMIT', '1440')   # whole route, passed to payinvoice
+# 18 Dec 2026: Paperclip's holds now ask 1250 blocks. Its hold carries OUR hash (checked before this cap), so it
+# can only settle once it has paid our invoice: a longer cltv risks only how long a stalled payment stays locked
+# (~1250 XBT blocks ≈ 9-10 days at worst), never the funds. Kilombino approved the same reasoning for PyBLØCK.
+PC_MAX_CLTV = int(os.environ.get('HEDGE_PC_MAX_CLTV', '1500'))
+PC_CLTV_LIMIT = os.environ.get('HEDGE_PC_CLTV_LIMIT', '1800')   # whole route, passed to payinvoice
 TOK = os.path.expanduser('~/.config/bridge-hedge/tokens.env')
 # lncli for each side, from the env file (kept out of the repo): HEDGE_XBT_LNCLI and HEDGE_SHA_LNCLI,
 # each a space-separated command, e.g. "docker exec <container> lncli --rpcserver=... --macaroonpath=..."
