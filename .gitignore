@@ -3,3 +3,4 @@ node_modules/
 sni-proxy/sni-proxy
 *.env
 code.json
+__pycache__/
